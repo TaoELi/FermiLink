@@ -570,7 +570,7 @@ def _make_zero_arg_state(
     }
 
 
-def test_cli_no_args_noninteractive_prints_status(
+def test_cli_setup_flag_noninteractive_prints_status(
     monkeypatch, tmp_path: Path, capsys
 ) -> None:
     monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
@@ -579,7 +579,7 @@ def test_cli_no_args_noninteractive_prints_status(
         zero_arg, "_probe_zero_arg_state", lambda: _make_zero_arg_state()
     )
 
-    code = cli.main([])
+    code = cli.main(["--setup"])
 
     assert code == 0
     out = capsys.readouterr().out
@@ -589,7 +589,7 @@ def test_cli_no_args_noninteractive_prints_status(
     assert "Run in an interactive terminal for guided setup" in out
 
 
-def test_cli_no_args_interactive_quit_from_main_menu(
+def test_cli_setup_flag_interactive_quit_from_main_menu(
     monkeypatch, tmp_path: Path, capsys
 ) -> None:
     monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
@@ -600,7 +600,7 @@ def test_cli_no_args_interactive_quit_from_main_menu(
     answers = iter(["10"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
-    code = cli.main([])
+    code = cli.main(["--setup"])
 
     assert code == 0
     out = capsys.readouterr().out
@@ -611,7 +611,7 @@ def test_cli_no_args_interactive_quit_from_main_menu(
     assert "Show system status" in out
 
 
-def test_cli_no_args_runs_provider_setup_before_menu(
+def test_cli_setup_flag_runs_provider_setup_before_menu(
     monkeypatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
@@ -637,13 +637,13 @@ def test_cli_no_args_runs_provider_setup_before_menu(
     answers = iter(["10"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
-    code = cli.main([])
+    code = cli.main(["--setup"])
 
     assert code == 0
     assert calls == ["None"]
 
 
-def test_cli_no_args_hero_banner_shows_on_each_invocation(
+def test_cli_setup_flag_hero_banner_shows_on_each_invocation(
     monkeypatch, tmp_path: Path, capsys
 ) -> None:
     monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
@@ -654,12 +654,12 @@ def test_cli_no_args_hero_banner_shows_on_each_invocation(
 
     answers_first = iter(["10"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers_first))
-    first_code = cli.main([])
+    first_code = cli.main(["--setup"])
     first_out = capsys.readouterr().out
 
     answers_second = iter(["10"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers_second))
-    second_code = cli.main([])
+    second_code = cli.main(["--setup"])
     second_out = capsys.readouterr().out
 
     assert first_code == 0
@@ -668,7 +668,7 @@ def test_cli_no_args_hero_banner_shows_on_each_invocation(
     assert "FFFFF  EEEEE  RRRR" in second_out
 
 
-def test_cli_no_args_hero_banner_only_once_within_single_run(
+def test_cli_setup_flag_hero_banner_only_once_within_single_run(
     monkeypatch, tmp_path: Path, capsys
 ) -> None:
     monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
@@ -679,11 +679,28 @@ def test_cli_no_args_hero_banner_only_once_within_single_run(
     answers = iter(["9", "10"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
-    code = cli.main([])
+    code = cli.main(["--setup"])
 
     assert code == 0
     out = capsys.readouterr().out
     assert out.count("FFFFF  EEEEE  RRRR") == 1
+
+
+def test_cli_no_args_launches_interactive_scientific_harness(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key")
+    answers = iter(["/help", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    code = cli.main([])
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "Minimal Scientific Agent Harness" in out
+    assert "/council" in out
+    assert "/model" in out
 
 
 def test_zero_arg_provider_status_row_is_concise() -> None:

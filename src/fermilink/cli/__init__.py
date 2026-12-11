@@ -25,6 +25,7 @@ from fermilink.cli.zero_arg import (
     _execute_cli_argv,
     _run_zero_arg_entrypoint,
 )
+from fermilink.harness.tui import HARNESS_ROOT_FLAGS, run_harness_cli
 from fermilink.cli.commands import agent as agent_commands
 from fermilink.cli.commands import gateway as gateway_commands
 from fermilink.cli.commands import implement as implement_commands
@@ -167,7 +168,6 @@ from fermilink.services import (
     start_service,
     stop_service,
 )
-
 
 DEFAULT_MAX_ZIP_BYTES = int(
     os.getenv("FERMILINK_SCIPKG_MAX_ZIP_BYTES", str(800 * 1024 * 1024))
@@ -446,8 +446,8 @@ def main(argv: list[str] | None = None) -> int:
         Process exit code (`0` on success).
     """
     effective_argv = _effective_argv(argv)
-    if not effective_argv:
-        return _run_zero_arg_entrypoint()
+    if not effective_argv or effective_argv[0].split("=", 1)[0] in HARNESS_ROOT_FLAGS:
+        return run_harness_cli(effective_argv)
     return _execute_cli_argv(effective_argv)
 
 

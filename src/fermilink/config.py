@@ -73,3 +73,15 @@ def resolve_runtime_root() -> Path:
         root = resolve_fermilink_home() / "runtime"
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def resolve_sessions_root() -> Path:
+    """Resolve interactive harness session storage root and ensure it exists."""
+
+    raw = os.getenv("FERMILINK_SESSIONS_ROOT")
+    if raw and raw.strip():
+        root = _resolve_path(raw, default=Path.cwd())
+    else:
+        root = resolve_fermilink_home() / "sessions"
+    root.mkdir(parents=True, exist_ok=True)
+    return root

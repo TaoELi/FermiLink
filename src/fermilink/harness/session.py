@@ -1,0 +1,473 @@
+"""Append-only JSONL session tree with hypothesis branching, job ledger, and usage totals."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Any
+import uuid
+
+from fermilink.config import resolve_sessions_root
+from fermilink.harness.types import ChatMessage, TokenUsage
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _new_entry_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _encode_cwd_slug(cwd: Path) -> str:
+    resolved = str(cwd.resolve())
+    tail = re.sub(r"[^A-Za-z0-9._-]+", "-", cwd.resolve().name).strip("-") or "root"
+    digest = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:10]
+    return f"{tail}-{digest}"
+
+
+@dataclass
+class TrackedJob:
+    """Tracked background simulation/experiment PID or SLURM job in a session."""
+
+    kind: LiteralJobKind
+    job_id: str
+    label: str = ""
+    state: str = "RUNNING"
+    started_at: str = field(default_factory=_utc_now_iso)
+    log_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "job_id": self.job_id,
+            "label": self.label,
+            "state": self.state,
+            "started_at": self.started_at,
+            "log_path": self.log_path,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TrackedJob:
+        raw_kind = str(data.get("kind") or "pid").strip().lower()
+        kind: LiteralJobKind = "slurm" if raw_kind == "slurm" else "pid"
+        return cls(
+            kind=kind,
+            job_id=str(data.get("job_id") or "").strip(),
+            label=str(data.get("label") or "").strip(),
+            state=str(data.get("state") or "UNKNOWN").strip(),
+            started_at=str(data.get("started_at") or _utc_now_iso()),
+            log_path=(
+                str(data["log_path"]) if isinstance(data.get("log_path"), str) else None
+            ),
+        )
+
+
+LiteralJobKind = str  # "pid" | "slurm"
+
+
+@dataclass
+class SessionEntry:
+    """Single node in the append-only session DAG."""
+
+    id: str
+    parent_id: str | None
+    entry_type: str  # "meta" | "message" | "compaction" | "peer_usage" | "jobs"
+    timestamp: str
+    payload: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "parent_id": self.parent_id,
+            "type": self.entry_type,
+            "timestamp": self.timestamp,
+            "payload": self.payload,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SessionEntry:
+        payload = data.get("payload")
+        return cls(
+            id=str(data.get("id") or _new_entry_id()),
+            parent_id=(
+                str(data["parent_id"])
+                if isinstance(data.get("parent_id"), str) and data["parent_id"]
+                else None
+            ),
+            entry_type=str(data.get("type") or "message"),
+            timestamp=str(data.get("timestamp") or _utc_now_iso()),
+            payload=dict(payload) if isinstance(payload, dict) else {},
+        )
+
+
+class HarnessSession:
+    """Persistent append-only tree session supporting `/fork`, `/compact`, and `--continue`."""
+
+    def __init__(
+        self,
+        *,
+        cwd: Path,
+        session_path: Path,
+        session_id: str | None = None,
+        name: str | None = None,
+    ) -> None:
+        self.cwd = cwd.resolve()
+        self.session_path = session_path
+        self.session_id = session_id or uuid.uuid4().hex[:12]
+        self.name = name
+        self._entries: list[SessionEntry] = []
+        self._by_id: dict[str, SessionEntry] = {}
+        self.leaf_id: str | None = None
+        self.latest_prompt_tokens: int = 0
+        self.tracked_jobs: dict[str, TrackedJob] = {}
+
+    @classmethod
+    def create_new(
+        cls,
+        cwd: Path,
+        *,
+        sessions_root: Path | None = None,
+        name: str | None = None,
+    ) -> HarnessSession:
+        root = sessions_root or resolve_sessions_root()
+        folder = root / _encode_cwd_slug(cwd)
+        folder.mkdir(parents=True, exist_ok=True)
+        sid = uuid.uuid4().hex[:12]
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        session_path = folder / f"{stamp}_{sid}.jsonl"
+        session = cls(
+            cwd=cwd,
+            session_path=session_path,
+            session_id=sid,
+            name=name,
+        )
+        session._append_entry(
+            "meta",
+            {
+                "session_id": sid,
+                "cwd": str(cwd.resolve()),
+                "name": name,
+                "version": 1,
+            },
+            advance_leaf=True,
+        )
+        return session
+
+    @classmethod
+    def load_file(
+        cls, session_path: Path, *, fallback_cwd: Path | None = None
+    ) -> HarnessSession:
+        lines = session_path.read_text(encoding="utf-8").splitlines()
+        entries: list[SessionEntry] = []
+        meta_cwd = fallback_cwd or Path.cwd()
+        sid = session_path.stem.split("_")[-1]
+        session_name: str | None = None
+
+        for raw in lines:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            entry = SessionEntry.from_dict(parsed)
+            entries.append(entry)
+            if entry.entry_type == "meta":
+                raw_cwd = entry.payload.get("cwd")
+                if isinstance(raw_cwd, str) and raw_cwd.strip():
+                    meta_cwd = Path(raw_cwd)
+                raw_sid = entry.payload.get("session_id")
+                if isinstance(raw_sid, str) and raw_sid.strip():
+                    sid = raw_sid.strip()
+                raw_name = entry.payload.get("name")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    session_name = raw_name.strip()
+
+        session = cls(
+            cwd=meta_cwd,
+            session_path=session_path,
+            session_id=sid,
+            name=session_name,
+        )
+        for entry in entries:
+            session._entries.append(entry)
+            session._by_id[entry.id] = entry
+            if entry.entry_type in {"meta", "message", "compaction"}:
+                session.leaf_id = entry.id
+                if entry.entry_type == "message":
+                    msg = ChatMessage.from_dict(entry.payload)
+                    if msg.role == "assistant" and msg.usage is not None:
+                        session.latest_prompt_tokens = msg.usage.prompt_total_tokens
+            elif entry.entry_type == "leaf_pointer":
+                target = entry.payload.get("target_id")
+                if isinstance(target, str) and target in session._by_id:
+                    session.leaf_id = target
+            elif entry.entry_type == "jobs":
+                raw_jobs = entry.payload.get("jobs")
+                if isinstance(raw_jobs, list):
+                    session.tracked_jobs = {
+                        f"{j.kind}:{j.job_id}": j
+                        for item in raw_jobs
+                        if isinstance(item, dict)
+                        for j in [TrackedJob.from_dict(item)]
+                        if j.job_id
+                    }
+        return session
+
+    @classmethod
+    def list_sessions_for_cwd(
+        cls,
+        cwd: Path,
+        *,
+        sessions_root: Path | None = None,
+    ) -> list[Path]:
+        root = sessions_root or resolve_sessions_root()
+        folder = root / _encode_cwd_slug(cwd)
+        if not folder.is_dir():
+            return []
+        files = [p for p in folder.glob("*.jsonl") if p.is_file()]
+        files.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+        return files
+
+    @classmethod
+    def load_latest_or_create(
+        cls,
+        cwd: Path,
+        *,
+        sessions_root: Path | None = None,
+    ) -> HarnessSession:
+        existing = cls.list_sessions_for_cwd(cwd, sessions_root=sessions_root)
+        if existing:
+            return cls.load_file(existing[0], fallback_cwd=cwd)
+        return cls.create_new(cwd, sessions_root=sessions_root)
+
+    def _append_entry(
+        self,
+        entry_type: str,
+        payload: dict[str, Any],
+        *,
+        parent_id: str | None = None,
+        advance_leaf: bool = True,
+    ) -> SessionEntry:
+        effective_parent = self.leaf_id if parent_id is None else parent_id
+        entry = SessionEntry(
+            id=_new_entry_id(),
+            parent_id=effective_parent,
+            entry_type=entry_type,
+            timestamp=_utc_now_iso(),
+            payload=payload,
+        )
+        self._entries.append(entry)
+        self._by_id[entry.id] = entry
+        if advance_leaf:
+            self.leaf_id = entry.id
+        self.session_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.session_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry.to_dict(), ensure_ascii=False) + "\n")
+        return entry
+
+    def append_message(self, message: ChatMessage) -> SessionEntry:
+        if message.role == "assistant" and message.usage is not None:
+            self.latest_prompt_tokens = message.usage.prompt_total_tokens
+        return self._append_entry("message", message.to_dict(), advance_leaf=True)
+
+    def record_peer_usage(
+        self,
+        *,
+        spec_id: str,
+        usage: TokenUsage,
+        mode: str = "consult",
+    ) -> SessionEntry:
+        return self._append_entry(
+            "peer_usage",
+            {
+                "spec_id": spec_id,
+                "mode": mode,
+                "usage": usage.to_dict(),
+            },
+            advance_leaf=False,
+        )
+
+    def upsert_tracked_job(self, job: TrackedJob) -> None:
+        key = f"{job.kind}:{job.job_id}"
+        self.tracked_jobs[key] = job
+        self._persist_jobs()
+
+    def update_job_state(self, kind: str, job_id: str, state: str) -> None:
+        key = f"{kind}:{job_id}"
+        if key in self.tracked_jobs:
+            existing = self.tracked_jobs[key]
+            self.tracked_jobs[key] = TrackedJob(
+                kind=existing.kind,
+                job_id=existing.job_id,
+                label=existing.label,
+                state=state,
+                started_at=existing.started_at,
+                log_path=existing.log_path,
+            )
+            self._persist_jobs()
+
+    def _persist_jobs(self) -> None:
+        self._append_entry(
+            "jobs",
+            {"jobs": [j.to_dict() for j in self.tracked_jobs.values()]},
+            advance_leaf=False,
+        )
+
+    def append_compaction(
+        self,
+        summary_markdown: str,
+        *,
+        usage: TokenUsage | None = None,
+    ) -> SessionEntry:
+        self.latest_prompt_tokens = 0
+        payload: dict[str, Any] = {"summary": summary_markdown}
+        if usage is not None:
+            payload["usage"] = usage.to_dict()
+        return self._append_entry("compaction", payload, advance_leaf=True)
+
+    def get_active_branch_entries(self) -> list[SessionEntry]:
+        """Walk parent pointers from `leaf_id` back to root, returning chronological order."""
+        chain: list[SessionEntry] = []
+        visited: set[str] = set()
+        cursor = self.leaf_id
+        while cursor and cursor in self._by_id and cursor not in visited:
+            visited.add(cursor)
+            node = self._by_id[cursor]
+            chain.append(node)
+            cursor = node.parent_id
+        chain.reverse()
+        return chain
+
+    def build_active_messages(self) -> list[ChatMessage]:
+        """Construct the active LLM context window along the current branch, honoring compactions."""
+        branch = self.get_active_branch_entries()
+        last_compaction_idx = -1
+        for idx, entry in enumerate(branch):
+            if entry.entry_type == "compaction":
+                last_compaction_idx = idx
+
+        messages: list[ChatMessage] = []
+        if last_compaction_idx >= 0:
+            summary = str(
+                branch[last_compaction_idx].payload.get("summary") or ""
+            ).strip()
+            if summary:
+                messages.append(
+                    ChatMessage(
+                        role="user",
+                        text=(
+                            "[Scientific Session Compaction Summary — Preserved Context]\n"
+                            f"{summary}"
+                        ),
+                    )
+                )
+                messages.append(
+                    ChatMessage(
+                        role="assistant",
+                        text="Acknowledged. Continuing from the preserved scientific state.",
+                    )
+                )
+            slice_entries = branch[last_compaction_idx + 1 :]
+        else:
+            slice_entries = branch
+
+        for entry in slice_entries:
+            if entry.entry_type == "message":
+                messages.append(ChatMessage.from_dict(entry.payload))
+        return messages
+
+    def list_branch_checkpoints(self) -> list[tuple[str, str, str]]:
+        """Return `(entry_id, role_or_type, preview)` along current branch for `/tree` & `/fork`."""
+        checkpoints: list[tuple[str, str, str]] = []
+        for entry in self.get_active_branch_entries():
+            if entry.entry_type == "message":
+                msg = ChatMessage.from_dict(entry.payload)
+                preview = (msg.text or "").replace("\n", " ").strip()
+                if not preview and msg.tool_calls:
+                    preview = "tools: " + ", ".join(tc.name for tc in msg.tool_calls)
+                elif not preview and msg.tool_results:
+                    preview = "results: " + ", ".join(
+                        tr.name for tr in msg.tool_results
+                    )
+                checkpoints.append((entry.id, msg.role, preview[:72]))
+            elif entry.entry_type == "compaction":
+                checkpoints.append(
+                    (entry.id, "compaction", "[Compacted scientific state]")
+                )
+        return checkpoints
+
+    def fork_to_entry(self, entry_id: str) -> bool:
+        """Move `leaf_id` to an existing node in the session tree so new turns branch from it."""
+        target_id = entry_id.strip()
+        # Allow prefix match for convenience in `/fork <short_id>`
+        if target_id not in self._by_id:
+            matches = [eid for eid in self._by_id if eid.startswith(target_id)]
+            if len(matches) == 1:
+                target_id = matches[0]
+            else:
+                return False
+        self.leaf_id = target_id
+        self._append_entry(
+            "leaf_pointer",
+            {"target_id": target_id},
+            parent_id=target_id,
+            advance_leaf=False,
+        )
+        return True
+
+    def compute_usage_totals(
+        self,
+    ) -> tuple[TokenUsage, TokenUsage, dict[str, TokenUsage]]:
+        """Return `(master_totals, peer_totals, breakdown_by_model)` across the entire session."""
+        master_totals = TokenUsage()
+        peer_totals = TokenUsage()
+        by_model: dict[str, TokenUsage] = {}
+
+        for entry in self._entries:
+            if entry.entry_type == "message":
+                msg = ChatMessage.from_dict(entry.payload)
+                if msg.role == "assistant" and msg.usage is not None:
+                    master_totals.add(msg.usage)
+                    key = (
+                        f"{msg.provider}/{msg.model_id}"
+                        if msg.provider and msg.model_id
+                        else (msg.model_id or "master")
+                    )
+                    by_model.setdefault(key, TokenUsage()).add(msg.usage)
+            elif entry.entry_type == "compaction":
+                raw_usage = entry.payload.get("usage")
+                if isinstance(raw_usage, dict):
+                    u = TokenUsage.from_dict(raw_usage)
+                    master_totals.add(u)
+                    by_model.setdefault("compaction", TokenUsage()).add(u)
+            elif entry.entry_type == "peer_usage":
+                raw_usage = entry.payload.get("usage")
+                if isinstance(raw_usage, dict):
+                    u = TokenUsage.from_dict(raw_usage)
+                    peer_totals.add(u)
+                    spec_id = str(entry.payload.get("spec_id") or "peer")
+                    by_model.setdefault(f"peer:{spec_id}", TokenUsage()).add(u)
+
+        return master_totals, peer_totals, by_model
+
+    def active_jobs_summary(self) -> list[TrackedJob]:
+        active_states = {
+            "RUNNING",
+            "PENDING",
+            "CONFIGURING",
+            "COMPLETING",
+            "REQUEUED",
+            "SUSPENDED",
+        }
+        return [
+            j for j in self.tracked_jobs.values() if j.state.upper() in active_states
+        ]
