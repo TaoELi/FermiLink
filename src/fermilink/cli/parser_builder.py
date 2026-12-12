@@ -9,11 +9,28 @@ def _cli():
     return cli
 
 
+_HARNESS_HELP_EPILOG = """\
+Interactive Scientific Agent Harness (default bare `fermilink`):
+  fermilink                        Launch interactive scientific TUI agent loop
+  -c, --continue                   Resume most recent session in current folder
+  -m, --model <spec>               Master model/harness (e.g. harness::agy, harness::pi, local/chemflow-qwen4)
+  --peers <spec1,spec2>            Concurrent peer models for /coexplore, /council, and peer_agents
+  --pkg <pkg1,pkg2|off>            Ground reasoning in scientific packages (e.g. pyscf,maxwelllink) or off
+  --collab <mode>                  Collaboration policy (off, coexplore, consult, audit, compete)
+  --reasoning <level>              Reasoning effort (off, low, medium, high, xhigh)
+  -p, --prompt <text|/cmd>         Run a single prompt or /slash command and exit
+  --no-anim                        Disable terminal cartoon & spinner animations
+  --harness-help                   Print standalone harness option reference
+"""
+
+
 def _build_parser() -> argparse.ArgumentParser:
     cli = _cli()
     parser = argparse.ArgumentParser(
         prog="fermilink",
         description="Unified FermiLink CLI for package management and service control.",
+        epilog=_HARNESS_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

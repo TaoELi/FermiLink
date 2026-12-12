@@ -125,6 +125,7 @@ class HarnessSession:
         self.leaf_id: str | None = None
         self.latest_prompt_tokens: int = 0
         self.tracked_jobs: dict[str, TrackedJob] = {}
+        self.cli_sessions: dict[str, dict[str, Any]] = {}
 
     @classmethod
     def create_new(
@@ -205,7 +206,9 @@ class HarnessSession:
                 if entry.entry_type == "message":
                     msg = ChatMessage.from_dict(entry.payload)
                     if msg.role == "assistant" and msg.usage is not None:
-                        session.latest_prompt_tokens = msg.usage.prompt_total_tokens
+                        session.latest_prompt_tokens = (
+                            msg.usage.effective_context_tokens
+                        )
             elif entry.entry_type == "leaf_pointer":
                 target = entry.payload.get("target_id")
                 if isinstance(target, str) and target in session._by_id:
@@ -220,6 +223,14 @@ class HarnessSession:
                         for j in [TrackedJob.from_dict(item)]
                         if j.job_id
                     }
+            elif entry.entry_type == "cli_session":
+                spec_id = str(entry.payload.get("spec_id") or "").strip()
+                native_id = str(entry.payload.get("native_id") or "").strip()
+                if spec_id:
+                    if native_id:
+                        session.cli_sessions[spec_id] = dict(entry.payload)
+                    else:
+                        session.cli_sessions.pop(spec_id, None)
         return session
 
     @classmethod
@@ -276,8 +287,42 @@ class HarnessSession:
 
     def append_message(self, message: ChatMessage) -> SessionEntry:
         if message.role == "assistant" and message.usage is not None:
-            self.latest_prompt_tokens = message.usage.prompt_total_tokens
+            self.latest_prompt_tokens = message.usage.effective_context_tokens
         return self._append_entry("message", message.to_dict(), advance_leaf=True)
+
+    def reload_external_updates(self) -> None:
+        """Merge side-channel `jobs` and `peer_usage` entries written by CLI helper shims."""
+        if not self.session_path.is_file():
+            return
+        try:
+            lines = self.session_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return
+        for raw in lines:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            entry = SessionEntry.from_dict(parsed)
+            if entry.id in self._by_id:
+                continue
+            self._entries.append(entry)
+            self._by_id[entry.id] = entry
+            if entry.entry_type == "jobs":
+                raw_jobs = entry.payload.get("jobs")
+                if isinstance(raw_jobs, list):
+                    self.tracked_jobs = {
+                        f"{j.kind}:{j.job_id}": j
+                        for item in raw_jobs
+                        if isinstance(item, dict)
+                        for j in [TrackedJob.from_dict(item)]
+                        if j.job_id
+                    }
 
     def record_peer_usage(
         self,
@@ -322,6 +367,49 @@ class HarnessSession:
             advance_leaf=False,
         )
 
+    def get_cli_session_state(self, spec_id: str) -> dict[str, Any] | None:
+        """Return native CLI session state if it matches the active branch (`leaf_id` ancestry)."""
+        state = self.cli_sessions.get(spec_id)
+        if not state or not state.get("native_id"):
+            return None
+        anchor_leaf = state.get("anchor_leaf_id")
+        if anchor_leaf:
+            active_ids = {e.id for e in self.get_active_branch_entries()}
+            if anchor_leaf not in active_ids:
+                return None
+        return state
+
+    def set_cli_session_state(
+        self,
+        *,
+        spec_id: str,
+        native_id: str,
+        synced_msg_count: int,
+        anchor_leaf_id: str | None = None,
+    ) -> None:
+        payload = {
+            "spec_id": spec_id,
+            "native_id": native_id,
+            "synced_msg_count": int(synced_msg_count),
+            "anchor_leaf_id": anchor_leaf_id or self.leaf_id,
+        }
+        self.cli_sessions[spec_id] = payload
+        self._append_entry("cli_session", payload, advance_leaf=False)
+
+    def clear_cli_session_state(self, spec_id: str | None = None) -> None:
+        if spec_id is None:
+            keys = list(self.cli_sessions.keys())
+            self.cli_sessions.clear()
+            for k in keys:
+                self._append_entry(
+                    "cli_session", {"spec_id": k, "native_id": ""}, advance_leaf=False
+                )
+        elif spec_id in self.cli_sessions:
+            self.cli_sessions.pop(spec_id, None)
+            self._append_entry(
+                "cli_session", {"spec_id": spec_id, "native_id": ""}, advance_leaf=False
+            )
+
     def append_compaction(
         self,
         summary_markdown: str,
@@ -329,6 +417,7 @@ class HarnessSession:
         usage: TokenUsage | None = None,
     ) -> SessionEntry:
         self.latest_prompt_tokens = 0
+        self.clear_cli_session_state()
         payload: dict[str, Any] = {"summary": summary_markdown}
         if usage is not None:
             payload["usage"] = usage.to_dict()

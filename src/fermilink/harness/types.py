@@ -6,8 +6,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 BackendKind = Literal["api", "harness"]
-ReasoningLevel = Literal["off", "low", "medium", "high", "xhigh"]
-CollabMode = Literal["off", "consult", "audit", "compete"]
+ReasoningLevel = Literal["off", "low", "medium", "high", "xhigh", "max"]
+CollabMode = Literal["off", "coexplore", "consult", "audit", "compete"]
 
 SUPPORTED_REASONING_LEVELS: tuple[str, ...] = (
     "off",
@@ -15,9 +15,11 @@ SUPPORTED_REASONING_LEVELS: tuple[str, ...] = (
     "medium",
     "high",
     "xhigh",
+    "max",
 )
 SUPPORTED_COLLAB_MODES: tuple[str, ...] = (
     "off",
+    "coexplore",
     "consult",
     "audit",
     "compete",
@@ -38,6 +40,7 @@ MODEL_PRICING_PER_MILLION: dict[str, tuple[float, float, float, float]] = {
     "claude-haiku-4-5": (0.80, 4.0, 0.08, 1.0),
     "claude-3-5-haiku": (0.80, 4.0, 0.08, 1.0),
     # OpenAI / Codex
+    "gpt-6": (2.50, 10.0, 0.625, 0.0),
     "gpt-5.4": (2.50, 10.0, 0.625, 0.0),
     "gpt-5": (2.00, 8.0, 0.50, 0.0),
     "gpt-5-mini": (0.40, 1.60, 0.10, 0.0),
@@ -119,6 +122,7 @@ class TokenUsage:
     cost_usd: float = 0.0
     is_harness_or_sub: bool = False
     estimated: bool = False
+    context_tokens: int = 0
 
     @property
     def prompt_total_tokens(self) -> int:
@@ -127,6 +131,12 @@ class TokenUsage:
             + max(0, self.cache_read_tokens)
             + max(0, self.cache_write_tokens)
         )
+
+    @property
+    def effective_context_tokens(self) -> int:
+        if self.context_tokens > 0:
+            return max(0, int(self.context_tokens))
+        return self.prompt_total_tokens
 
     @property
     def total_tokens(self) -> int:
@@ -154,7 +164,7 @@ class TokenUsage:
             self.estimated = True
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cache_read_tokens": self.cache_read_tokens,
@@ -164,6 +174,9 @@ class TokenUsage:
             "is_harness_or_sub": self.is_harness_or_sub,
             "estimated": self.estimated,
         }
+        if self.context_tokens > 0:
+            out["context_tokens"] = self.context_tokens
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> TokenUsage:
@@ -178,6 +191,7 @@ class TokenUsage:
             cost_usd=float(data.get("cost_usd") or 0.0),
             is_harness_or_sub=bool(data.get("is_harness_or_sub", False)),
             estimated=bool(data.get("estimated", False)),
+            context_tokens=int(data.get("context_tokens") or 0),
         )
 
 

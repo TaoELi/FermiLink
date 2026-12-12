@@ -42,7 +42,8 @@ from fermilink.harness.types import (
     format_compact_tokens,
 )
 
-MAX_TOOL_ITERATIONS = 40
+MAX_TOOL_ITERATIONS = 50
+_TOOL_STEP_BUDGET_WARN_REMAINING = 6
 AUTO_COMPACT_THRESHOLD_RATIO = 0.85
 
 _AT_FILE_TOKEN_RE = re.compile(r"(?:^|(?<=\s))@([A-Za-z0-9._~/\\-]+)")
@@ -182,6 +183,8 @@ class HarnessRuntime:
         self.steering_queue: deque[str] = deque()
         self.live_status: str = ""
         self.abort_event: asyncio.Event | None = None
+        self._in_stream_turn: bool = False
+        self._steer_interrupt_requested: bool = False
 
         self.package_catalog: dict[str, ScientificPackageEntry] = {}
         self.skills: list[SkillEntry] = []
@@ -221,7 +224,20 @@ class HarnessRuntime:
         if cleaned:
             self.steering_queue.append(cleaned)
 
+    def steer_active_turn(self, text: str) -> bool:
+        """Queue a user steering prompt anytime during reasoning; interrupts active stream cleanly."""
+        cleaned = text.strip()
+        if not cleaned:
+            return False
+        self.steering_queue.append(cleaned)
+        if self._in_stream_turn and self.abort_event is not None:
+            self._steer_interrupt_requested = True
+            self.abort_event.set()
+            return True
+        return False
+
     def request_abort(self) -> None:
+        self._steer_interrupt_requested = False
         if self.abort_event is not None:
             self.abort_event.set()
 
@@ -241,6 +257,7 @@ class HarnessRuntime:
             hpc_profile=(self.hpc_profile_path, self.hpc_profile_data),
             peers=self.config.peers,
             collab_mode=self.config.collab_mode,
+            is_cli_harness=(self.config.master.backend == "harness"),
         )
 
     def make_tool_context(
@@ -304,6 +321,7 @@ class HarnessRuntime:
             cwd=self.cwd,
             auth_path=self.auth_path,
             http_client=self.http_client,
+            readonly=True,
         )
         emit_event(
             on_event,
@@ -327,6 +345,18 @@ class HarnessRuntime:
         on_event: EventCallback | None = None,
     ) -> ChatMessage | None:
         """Execute a complete multi-step agent turn (LLM <-> scientific tools) until settled."""
+        # Auto-compact prior history BEFORE appending `user_msg` so the new prompt & images are never swallowed
+        ctx_limit = max(16_000, self.config.master.context_window)
+        if (
+            self.config.auto_compact
+            and self.session.latest_prompt_tokens
+            > int(ctx_limit * AUTO_COMPACT_THRESHOLD_RATIO)
+        ):
+            try:
+                await self.compact_session(on_event=on_event)
+            except BackendError:
+                pass
+
         expanded_text, images = extract_at_file_attachments(user_input, cwd=self.cwd)
         user_msg = ChatMessage(role="user", text=expanded_text, images=images)
         self.session.append_message(user_msg)
@@ -348,15 +378,22 @@ class HarnessRuntime:
                 if abort_ev.is_set():
                     break
 
-                # Auto-compact before hitting context window ceiling
+                # Mid-loop auto-compact only after tool iterations (`_step > 0`)
                 ctx_limit = max(16_000, self.config.master.context_window)
                 if (
-                    self.config.auto_compact
+                    _step > 0
+                    and self.config.auto_compact
                     and self.session.latest_prompt_tokens
                     > int(ctx_limit * AUTO_COMPACT_THRESHOLD_RATIO)
                 ):
                     try:
                         await self.compact_session(on_event=on_event)
+                        self.session.append_message(
+                            ChatMessage(
+                                role="user",
+                                text="Continue executing the active objective from the Immediate Next Steps above.",
+                            )
+                        )
                     except BackendError:
                         pass
 
@@ -367,19 +404,65 @@ class HarnessRuntime:
                     cwd=self.cwd,
                     auth_path=self.auth_path,
                     http_client=self.http_client,
+                    session_path=self.session.session_path,
+                    session=self.session,
+                    runtime_config=self.config,
                 )
 
-                self.live_status = f"thinking ({self.config.master.display_label})..."
-                turn_res = await backend.stream_turn(
-                    system_prompt=system_prompt,
-                    messages=history,
-                    tools=registry.schemas(),
-                    reasoning_effort=self.config.reasoning_effort,
-                    on_event=on_event,
-                    abort_event=abort_ev,
-                )
+                self.live_status = f"reasoning ({self.config.master.display_label})..."
+                self._in_stream_turn = True
+                try:
+                    turn_res = await backend.stream_turn(
+                        system_prompt=system_prompt,
+                        messages=history,
+                        tools=registry.schemas(),
+                        reasoning_effort=self.config.reasoning_effort,
+                        on_event=on_event,
+                        abort_event=abort_ev,
+                    )
+                finally:
+                    self._in_stream_turn = False
                 self.live_status = ""
+                if self.config.master.backend == "harness":
+                    self.session.reload_external_updates()
                 last_assistant = turn_res.message
+
+                # Handle live mid-reasoning user steering interrupt cleanly!
+                if self._steer_interrupt_requested and self.steering_queue:
+                    self._steer_interrupt_requested = False
+                    abort_ev.clear()
+                    # Persist partial assistant thoughts/text without dangling tool_calls
+                    if (
+                        last_assistant.text.strip() or last_assistant.thinking.strip()
+                    ) and not last_assistant.tool_calls:
+                        self.session.append_message(last_assistant)
+                    prev_cli_state = self.session.cli_sessions.get(
+                        self.config.master.spec_id
+                    )
+                    synced_before_steer = len(self.session.build_active_messages())
+                    while self.steering_queue:
+                        steered = self.steering_queue.popleft()
+                        s_txt, s_imgs = extract_at_file_attachments(
+                            steered, cwd=self.cwd
+                        )
+                        self.session.append_message(
+                            ChatMessage(
+                                role="user",
+                                text=(
+                                    "[Live user steering — incorporate immediately and adjust your plan]:\n"
+                                    f"{s_txt}"
+                                ),
+                                images=s_imgs,
+                            )
+                        )
+                    if prev_cli_state and prev_cli_state.get("native_id"):
+                        self.session.set_cli_session_state(
+                            spec_id=self.config.master.spec_id,
+                            native_id=str(prev_cli_state["native_id"]),
+                            synced_msg_count=synced_before_steer,
+                        )
+                    continue
+
                 self.session.append_message(last_assistant)
 
                 if abort_ev.is_set():
@@ -403,6 +486,13 @@ class HarnessRuntime:
                             ),
                         )
                     self.live_status = ""
+                    remaining_steps = MAX_TOOL_ITERATIONS - (_step + 1)
+                    if results and remaining_steps == _TOOL_STEP_BUDGET_WARN_REMAINING:
+                        results[-1].content = (
+                            f"{results[-1].content}\n\n"
+                            f"[Step budget notice: {remaining_steps} tool steps remaining in this turn — "
+                            "finish reading/exploration and write, execute, and verify all required deliverables now.]"
+                        )
                     if results:
                         self.session.append_message(
                             ChatMessage(role="tool", tool_results=results)

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
+import glob
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import subprocess
+import tomllib
 from typing import Any
 
 import httpx
@@ -25,7 +29,15 @@ from fermilink.providers import provider_bin_env_key, resolve_provider_binary
 HARNESS_CONFIG_FILENAME = "harness.json"
 HARNESS_AUTH_FILENAME = "harness_auth.json"
 
-SUPPORTED_CLI_HARNESSES: tuple[str, ...] = ("codex", "claude", "agy", "opencode")
+SUPPORTED_CLI_HARNESSES: tuple[str, ...] = (
+    "codex",
+    "claude",
+    "agy",
+    "pi",
+    "opencode",
+    "goose",
+    "aider",
+)
 _CLI_HARNESS_ALIASES: dict[str, str] = {"gemini": "agy", "antigravity": "agy"}
 
 _PLACEHOLDER_KEYS = {
@@ -55,6 +67,20 @@ PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "local": ("FERMILINK_LOCAL_API_KEY", "LOCAL_LLM_API_KEY"),
 }
 
+_LOCAL_SERVER_CANDIDATE_PORTS: tuple[int, ...] = (8000, 11434, 30000, 1234)
+
+
+def _autodetect_local_openai_base_url() -> str:
+    """Probe common localhost LLM ports (vLLM :8000, Ollama :11434, SGLang :30000, LM Studio :1234)."""
+    for port in _LOCAL_SERVER_CANDIDATE_PORTS:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.06):
+                return f"http://127.0.0.1:{port}/v1"
+        except OSError:
+            continue
+    return "http://127.0.0.1:11434/v1"
+
+
 PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
     "anthropic": "https://api.anthropic.com",
     "openai": "https://api.openai.com/v1",
@@ -66,101 +92,116 @@ PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
 }
 
 PROVIDER_DISPLAY_NAMES: dict[str, str] = {
-    "anthropic": "Anthropic API (Direct — Claude)",
-    "openai": "OpenAI / Codex API (Direct — GPT / o-series / Codex)",
-    "gemini": "Google Gemini API (Direct — Gemini)",
-    "deepseek": "DeepSeek API (Direct — R1 / V3)",
-    "openrouter": "OpenRouter API (Direct — Multi-model gateway)",
-    "local": "Local / HPC Endpoint (Direct — Ollama / vLLM / OpenAI-compat)",
+    "anthropic": "anthropic         · Claude API",
+    "openai": "openai            · GPT / o-series API",
+    "gemini": "gemini            · Gemini API",
+    "deepseek": "deepseek          · DeepSeek API",
+    "openrouter": "openrouter        · OpenRouter API",
+    "local": "local             · Local GPU / vLLM / Ollama",
 }
 
 CLI_HARNESS_DISPLAY_NAMES: dict[str, str] = {
-    "codex": "harness::codex    (Local Codex CLI — subscription/local login)",
-    "claude": "harness::claude   (Local Claude Code CLI — subscription/local login)",
-    "agy": "harness::agy      (Local Google Antigravity CLI — Gemini 4 / Claude)",
-    "opencode": "harness::opencode (Local OpenCode CLI)",
+    "codex": "harness::codex    · Codex CLI",
+    "claude": "harness::claude   · Claude Code CLI",
+    "agy": "harness::agy      · Antigravity CLI",
+    "pi": "harness::pi       · Pi open-source CLI",
+    "opencode": "harness::opencode · OpenCode CLI",
+    "goose": "harness::goose    · Goose open-source CLI",
+    "aider": "harness::aider    · Aider open-source CLI",
 }
 
 # Curated models per Direct API provider: (model_id, context_window, description)
 API_PROVIDER_MODEL_CATALOG: dict[str, tuple[tuple[str, int, str], ...]] = {
     "anthropic": (
-        ("claude-sonnet-4-6", 200_000, "Balanced speed & scientific coding"),
-        ("claude-opus-4-6", 200_000, "Frontier reasoning & complex synthesis"),
-        ("claude-sonnet-4-5", 200_000, "High-reliability coding & analysis"),
-        ("claude-opus-4-5", 200_000, "Deep theoretical & architectural work"),
-        ("claude-haiku-4-5", 200_000, "Fast recon & lightweight tasks"),
+        ("claude-sonnet-4-6", 200_000, "Balanced coding & science"),
+        ("claude-opus-4-6", 200_000, "Deepest reasoning"),
+        ("claude-sonnet-4-5", 200_000, "Reliable coding"),
+        ("claude-opus-4-5", 200_000, "Theoretical synthesis"),
+        ("claude-haiku-4-5", 200_000, "Fast lightweight"),
     ),
     "openai": (
-        ("gpt-5.4", 272_000, "Frontier reasoning, math & scientific coding"),
-        ("gpt-5.3-codex", 272_000, "Codex-tuned engineering & simulation model"),
-        ("gpt-5", 272_000, "General flagship GPT-5"),
-        ("gpt-5-mini", 272_000, "Fast, low-cost reasoning"),
-        ("o3", 200_000, "Deep analytical & mathematical verification"),
+        ("gpt-5.4", 272_000, "Frontier math & coding"),
+        ("gpt-5.3-codex", 272_000, "Codex simulation model"),
+        ("gpt-5", 272_000, "Flagship general"),
+        ("gpt-5-mini", 272_000, "Fast low-cost"),
+        ("o3", 200_000, "Analytical derivations"),
         ("o4-mini", 200_000, "Fast STEM reasoning"),
-        ("codex-mini-latest", 200_000, "Fast Responses-API coding specialist"),
-        ("gpt-4.1", 1_000_000, "1M-context non-reasoning instruction model"),
+        ("codex-mini-latest", 200_000, "Fast coding"),
+        ("gpt-4.1", 1_000_000, "1M context"),
     ),
     "gemini": (
-        ("gemini-2.5-pro", 1_048_576, "1M-context scientific & multimodal reasoning"),
-        ("gemini-2.5-flash", 1_048_576, "Fast 1M-context multimodal analysis"),
-        ("gemini-3-pro-preview", 1_048_576, "Next-gen Gemini 3 Pro preview"),
-        ("gemini-3-flash-preview", 1_048_576, "Next-gen Gemini 3 Flash preview"),
+        ("gemini-2.5-pro", 1_048_576, "1M multimodal reasoning"),
+        ("gemini-2.5-flash", 1_048_576, "Fast 1M multimodal"),
+        ("gemini-3-pro-preview", 1_048_576, "Gemini 3 Pro preview"),
+        ("gemini-3-flash-preview", 1_048_576, "Gemini 3 Flash preview"),
     ),
     "deepseek": (
-        ("deepseek-reasoner", 128_000, "DeepSeek-R1 long-chain analytical derivation"),
-        ("deepseek-chat", 128_000, "DeepSeek-V3 fast general coding"),
+        ("deepseek-reasoner", 128_000, "DeepSeek-R1 derivations"),
+        ("deepseek-chat", 128_000, "DeepSeek-V3 coding"),
     ),
     "openrouter": (
-        ("anthropic/claude-sonnet-4.6", 200_000, "Claude Sonnet 4.6 via OpenRouter"),
-        ("anthropic/claude-opus-4.6", 200_000, "Claude Opus 4.6 via OpenRouter"),
-        ("openai/gpt-5.4", 272_000, "GPT-5.4 via OpenRouter"),
-        ("google/gemini-2.5-pro", 1_048_576, "Gemini 2.5 Pro via OpenRouter"),
-        ("deepseek/deepseek-r1", 128_000, "DeepSeek R1 via OpenRouter"),
-        ("qwen/qwen3-coder", 256_000, "Qwen3 Coder open-weight specialist"),
+        ("anthropic/claude-sonnet-4.6", 200_000, "Claude Sonnet 4.6"),
+        ("anthropic/claude-opus-4.6", 200_000, "Claude Opus 4.6"),
+        ("openai/gpt-5.4", 272_000, "GPT-5.4"),
+        ("google/gemini-2.5-pro", 1_048_576, "Gemini 2.5 Pro"),
+        ("deepseek/deepseek-r1", 128_000, "DeepSeek R1"),
+        ("qwen/qwen3-coder", 256_000, "Qwen3 Coder"),
     ),
     "local": (
-        ("qwen2.5-coder:32b", 128_000, "Local Ollama / vLLM Qwen Coder"),
-        ("deepseek-r1:32b", 128_000, "Local Ollama / vLLM DeepSeek R1"),
-        ("llama3.3:70b", 128_000, "Local Ollama / vLLM Llama 3.3"),
+        ("qwen2.5-coder:32b", 128_000, "Qwen2.5 Coder 32B"),
+        ("deepseek-r1:32b", 128_000, "DeepSeek R1 32B"),
+        ("llama3.3:70b", 128_000, "Llama 3.3 70B"),
     ),
 }
 
 # Curated models per Local CLI Harness (`harness::<cli>`): (model_id, description)
 CLI_HARNESS_MODEL_CATALOG: dict[str, tuple[tuple[str, str], ...]] = {
     "codex": (
-        ("default", "Use Codex CLI's own configured default (no --model override)"),
-        ("gpt-5.4", "Override Codex CLI -> gpt-5.4"),
-        ("gpt-5.3-codex", "Override Codex CLI -> gpt-5.3-codex"),
-        ("gpt-5.2-codex", "Override Codex CLI -> gpt-5.2-codex"),
-        ("gpt-5.1-codex-max", "Override Codex CLI -> gpt-5.1-codex-max"),
-        ("gpt-5-codex", "Override Codex CLI -> gpt-5-codex"),
-        ("gpt-5-mini", "Override Codex CLI -> gpt-5-mini"),
-        ("o3", "Override Codex CLI -> o3"),
-        ("o4-mini", "Override Codex CLI -> o4-mini"),
+        ("default", "CLI default"),
+        ("gpt-5.4", "GPT-5.4"),
+        ("gpt-5.3-codex", "GPT-5.3 Codex"),
+        ("gpt-5.2-codex", "GPT-5.2 Codex"),
+        ("gpt-5.1-codex-max", "GPT-5.1 Codex Max"),
+        ("gpt-5-codex", "GPT-5 Codex"),
+        ("gpt-5-mini", "GPT-5 Mini"),
+        ("o3", "o3"),
+        ("o4-mini", "o4-mini"),
     ),
     "claude": (
-        ("default", "Use Claude CLI's own configured default (no --model override)"),
-        ("sonnet", "Claude CLI alias -> latest Sonnet (recommended)"),
-        ("opus", "Claude CLI alias -> latest Opus (deepest reasoning)"),
-        ("haiku", "Claude CLI alias -> latest Haiku (fastest)"),
-        ("claude-sonnet-4-6", "Explicit pin -> claude-sonnet-4-6"),
-        ("claude-opus-4-6", "Explicit pin -> claude-opus-4-6"),
-        ("claude-sonnet-4-5", "Explicit pin -> claude-sonnet-4-5"),
-        ("claude-haiku-4-5", "Explicit pin -> claude-haiku-4-5"),
+        ("default", "CLI default"),
+        ("sonnet", "Latest Sonnet"),
+        ("opus", "Latest Opus"),
+        ("haiku", "Latest Haiku"),
+        ("claude-sonnet-4-6", "Sonnet 4.6"),
+        ("claude-opus-4-6", "Opus 4.6"),
+        ("claude-sonnet-4-5", "Sonnet 4.5"),
+        ("claude-haiku-4-5", "Haiku 4.5"),
     ),
     "agy": (
-        ("default", "Use Antigravity (`agy`) CLI default (no --model override)"),
-        ("gemini-4-neon-high", "Antigravity -> Gemini 4 Neon (High)"),
-        ("gemini-4-neon-xhigh", "Antigravity -> Gemini 4 Neon (XHigh)"),
-        ("gemini-4-carbon-high", "Antigravity -> Gemini 4 Carbon (High)"),
-        ("gemini-4-hydrogen-high", "Antigravity -> Gemini 4 Hydrogen (High)"),
-        ("gemini-pro-orchestrator-neon", "Antigravity -> Orchestrator (Neon)"),
+        ("default", "CLI default"),
+        ("gemini-4-neon-high", "Gemini 4 Neon High"),
+        ("gemini-4-neon-xhigh", "Gemini 4 Neon XHigh"),
+        ("gemini-4-carbon-high", "Gemini 4 Carbon High"),
+        ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen High"),
+        ("gemini-pro-orchestrator-neon", "Orchestrator Neon"),
+    ),
+    "pi": (
+        ("default", "CLI default"),
+        ("anthropic/claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ("openai/gpt-5.4", "GPT-5.4"),
+        ("google/gemini-2.5-pro", "Gemini 2.5 Pro"),
     ),
     "opencode": (
-        ("default", "Use OpenCode CLI's own configured default (no --model override)"),
-        ("anthropic/claude-sonnet-4-5", "OpenCode -> Claude Sonnet"),
-        ("openai/gpt-5.4", "OpenCode -> GPT-5.4"),
-        ("google/gemini-2.5-pro", "OpenCode -> Gemini 2.5 Pro"),
+        ("default", "CLI default"),
+        ("anthropic/claude-sonnet-4-5", "Claude Sonnet 4.5"),
+        ("openai/gpt-5.4", "GPT-5.4"),
+        ("google/gemini-2.5-pro", "Gemini 2.5 Pro"),
+    ),
+    "goose": (
+        ("default", "CLI default"),
+    ),
+    "aider": (
+        ("default", "CLI default"),
     ),
 }
 
@@ -302,52 +343,402 @@ def resolve_api_credentials(
         base_url = (
             os.getenv("FERMILINK_LOCAL_BASE_URL", "").strip()
             or os.getenv("OPENAI_BASE_URL", "").strip()
-            or "http://127.0.0.1:11434/v1"
+            or _autodetect_local_openai_base_url()
         )
     if provider == "local" and not api_key:
         if (
-            os.getenv("FERMILINK_LOCAL_BASE_URL")
+            spec.base_url
+            or os.getenv("FERMILINK_LOCAL_BASE_URL", "").strip()
+            or os.getenv("OPENAI_BASE_URL", "").strip()
             or stored.get("base_url")
             or stored.get("api_key")
+            or spec.model_id not in {"probe", "check"}
         ):
             api_key = "EMPTY"
 
     return api_key, base_url.rstrip("/")
 
 
+def _search_common_cli_binary_paths(exe_name: str) -> str | None:
+    """Search common user/package-manager CLI directories when `PATH` is minimal."""
+    if os.path.isabs(exe_name):
+        p = Path(exe_name)
+        return str(p) if (p.is_file() and os.access(p, os.X_OK)) else None
+
+    home = Path.home()
+    candidates: list[Path] = []
+    if exe_name == "pi":
+        candidates.append(home / ".pi" / "agent" / "bin" / "pi")
+    candidates.extend(
+        [
+            home / ".local" / "bin" / exe_name,
+            home / ".npm-global" / "bin" / exe_name,
+            home / ".bun" / "bin" / exe_name,
+            home / ".cargo" / "bin" / exe_name,
+            home / "bin" / exe_name,
+            Path("/opt/homebrew/bin") / exe_name,
+            Path("/usr/local/bin") / exe_name,
+        ]
+    )
+    for nvm_bin in sorted(
+        glob.glob(str(home / ".nvm" / "versions" / "node" / "*" / "bin" / exe_name)),
+        reverse=True,
+    )[:4]:
+        candidates.append(Path(nvm_bin))
+
+    for cand in candidates:
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
 def resolve_cli_harness_binary(provider: str) -> str | None:
-    """Resolve executable path for a local CLI harness (`codex`, `claude`, `agy`, `opencode`)."""
+    """Resolve executable path for a local CLI harness (`codex`, `claude`, `agy`, `pi`, `opencode`, `goose`, `aider`)."""
     normalized = _CLI_HARNESS_ALIASES.get(
         provider.strip().lower(), provider.strip().lower()
     )
     if normalized not in SUPPORTED_CLI_HARNESSES:
         return None
-    if normalized == "agy":
-        raw_bin = (os.getenv("FERMILINK_AGY_BIN") or "agy").strip() or "agy"
-        parts = shlex.split(raw_bin)
-        exe = parts[0] if parts else raw_bin
-        found = shutil.which(exe)
-        if found:
-            return found
-        local_agy = Path.home() / ".local" / "bin" / "agy"
-        if local_agy.is_file() and os.access(local_agy, os.X_OK):
-            return str(local_agy)
-        return None
-
-    env_key = provider_bin_env_key(normalized)
-    raw_bin = resolve_provider_binary(
-        normalized,
-        provider_bin_override=os.getenv(env_key),
-    )
+    if normalized in {"agy", "pi", "goose", "aider"}:
+        env_var = f"FERMILINK_{normalized.upper()}_BIN"
+        raw_bin = (os.getenv(env_var) or normalized).strip() or normalized
+    else:
+        env_key = provider_bin_env_key(normalized)
+        raw_bin = resolve_provider_binary(
+            normalized,
+            provider_bin_override=os.getenv(env_key),
+        )
     parts = shlex.split(raw_bin)
     exe = parts[0] if parts else raw_bin
-    return shutil.which(exe)
+    found = shutil.which(exe)
+    if found:
+        return found
+    # Only search standard default install locations when no custom override path failed
+    env_override_key = (
+        f"FERMILINK_{normalized.upper()}_BIN"
+        if normalized in {"agy", "pi", "goose", "aider"}
+        else provider_bin_env_key(normalized)
+    )
+    if os.getenv(env_override_key, "").strip():
+        return _search_common_cli_binary_paths(exe) if os.path.isabs(exe) else None
+    return _search_common_cli_binary_paths(exe)
 
 
 def is_cli_harness_installed(provider: str) -> tuple[bool, str | None]:
-    """Check if a local preset CLI harness (`codex`, `claude`, `agy`, `opencode`) exists."""
+    """Check if a local preset CLI harness (`codex`, `claude`, `agy`, `pi`, `opencode`, `goose`, `aider`) exists."""
     resolved = resolve_cli_harness_binary(provider)
     return (resolved is not None), resolved
+
+
+def _resolve_codex_home() -> Path:
+    raw = (
+        os.getenv("FERMILINK_CODEX_HOME", "").strip()
+        or os.getenv("CODEX_HOME", "").strip()
+    )
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".codex"
+
+
+@lru_cache(maxsize=16)
+def _probe_codex_login_status_cmd(codex_bin: str, codex_home_str: str) -> bool:
+    """Fallback auth check via `codex login status` for OS Keychain / Keyring credential stores."""
+    env = dict(os.environ)
+    env["CODEX_HOME"] = codex_home_str
+    try:
+        res = subprocess.run(
+            [codex_bin, "login", "status"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}".lower()
+    return res.returncode == 0 and "logged in" in combined and "not logged in" not in combined
+
+
+def _has_any_provider_env_key() -> bool:
+    return any(
+        bool(os.getenv(k, "").strip())
+        for keys in PROVIDER_ENV_KEYS.values()
+        for k in keys
+    )
+
+
+def is_cli_harness_authenticated(provider: str) -> bool:
+    """Best-effort check that an installed CLI harness has local login/API credentials."""
+    normalized = _CLI_HARNESS_ALIASES.get(
+        provider.strip().lower(), provider.strip().lower()
+    )
+    home = Path.home()
+    if normalized == "codex":
+        codex_home = _resolve_codex_home()
+        for fn in ("auth.json", ".credentials.json"):
+            fp = codex_home / fn
+            if fp.is_file():
+                try:
+                    if fp.stat().st_size > 0:
+                        return True
+                except OSError:
+                    return True
+        auth_mode = (
+            os.getenv("FERMILINK_CODEX_AUTH_MODE", "").strip()
+            or os.getenv("CODEX_AUTH_MODE", "").strip()
+        ).lower()
+        if auth_mode in {"login", "oauth", "keychain", "keyring", "stored"}:
+            return True
+        if any(
+            bool(os.getenv(k, "").strip())
+            and os.getenv(k, "").strip() not in _PLACEHOLDER_KEYS
+            for k in (*PROVIDER_ENV_KEYS["openai"], "CODEX_ACCESS_TOKEN")
+        ):
+            return True
+        # Check OS Keychain / Keyring store via `codex login status` if codex_home has config/state
+        if codex_home.is_dir() and any(
+            (codex_home / marker).exists()
+            for marker in ("config.toml", "models_cache.json", "version.json")
+        ):
+            codex_bin = resolve_cli_harness_binary("codex")
+            if codex_bin and _probe_codex_login_status_cmd(codex_bin, str(codex_home)):
+                return True
+        return False
+    if normalized == "claude":
+        if (home / ".claude" / ".credentials.json").is_file():
+            return True
+        return any(
+            bool(os.getenv(k, "").strip())
+            for k in (*PROVIDER_ENV_KEYS["anthropic"], "ANTHROPIC_AUTH_TOKEN")
+        )
+    if normalized == "agy":
+        if (
+            home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        ).is_file():
+            return True
+        return any(
+            bool(os.getenv(k, "").strip())
+            for k in PROVIDER_ENV_KEYS["gemini"]
+        )
+    if normalized == "pi":
+        pi_dir = Path(os.getenv("PI_CODING_AGENT_DIR") or (home / ".pi" / "agent"))
+        auth_f = pi_dir / "auth.json"
+        if auth_f.is_file():
+            try:
+                data = json.loads(auth_f.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data:
+                    return True
+            except (OSError, json.JSONDecodeError):
+                pass
+        return _has_any_provider_env_key()
+    if normalized == "opencode":
+        if (home / ".local" / "share" / "opencode" / "auth.json").is_file():
+            return True
+        return _has_any_provider_env_key()
+    if normalized in {"goose", "aider"}:
+        return _has_any_provider_env_key()
+    return False
+
+
+@dataclass
+class CodexModelMeta:
+    slug: str
+    description: str = ""
+    context_window: int = 272_000
+    default_reasoning_level: str = "high"
+    supported_reasoning_levels: tuple[str, ...] = ()
+    visibility: str = "list"
+
+
+@dataclass
+class CodexLocalState:
+    configured_model: str | None = None
+    configured_reasoning_effort: str | None = None
+    migrations: dict[str, str] = field(default_factory=dict)
+    models_by_slug: dict[str, CodexModelMeta] = field(default_factory=dict)
+    visible_models: list[tuple[str, str]] = field(default_factory=list)
+
+    def migrate_slug(self, slug: str | None) -> str | None:
+        if not slug:
+            return slug
+        cur = slug.strip()
+        visited: set[str] = set()
+        while cur in self.migrations and cur not in visited:
+            visited.add(cur)
+            nxt = self.migrations[cur].strip()
+            if not nxt:
+                break
+            cur = nxt
+        return cur
+
+
+def _parse_toml_dict_lenient(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    try:
+        parsed = tomllib.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except tomllib.TOMLDecodeError:
+        pass
+    # Fallback line scan for top-level `model = ...` before first `[table]` header
+    fallback: dict[str, Any] = {}
+    for ln in raw.splitlines():
+        stripped = ln.strip()
+        if stripped.startswith("["):
+            break
+        m = re.match(r'^model\s*=\s*["\']?([^"\'#\s]+)["\']?', stripped)
+        if m:
+            fallback["model"] = m.group(1).strip()
+        em = re.match(
+            r'^model_reasoning_effort\s*=\s*["\']?([^"\'#\s]+)["\']?', stripped
+        )
+        if em:
+            fallback["model_reasoning_effort"] = em.group(1).strip()
+    return fallback
+
+
+def probe_codex_local_state() -> CodexLocalState:
+    """Read `$CODEX_HOME/config.toml` (TOML + profiles + migrations) and `models_cache.json`."""
+    state = CodexLocalState()
+    codex_home = _resolve_codex_home()
+
+    cfg = _parse_toml_dict_lenient(codex_home / "config.toml")
+    notice = cfg.get("notice")
+    if isinstance(notice, dict) and isinstance(notice.get("model_migrations"), dict):
+        for old_m, new_m in notice["model_migrations"].items():
+            if isinstance(old_m, str) and isinstance(new_m, str) and old_m.strip() and new_m.strip():
+                state.migrations[old_m.strip()] = new_m.strip()
+
+    raw_model = cfg.get("model") if isinstance(cfg.get("model"), str) else None
+    raw_effort = (
+        cfg.get("model_reasoning_effort")
+        if isinstance(cfg.get("model_reasoning_effort"), str)
+        else None
+    )
+
+    # Support Codex `profile = "<name>"` (`[profiles.<name>]` & `<name>.config.toml`)
+    active_profile = cfg.get("profile") if isinstance(cfg.get("profile"), str) else None
+    if active_profile and active_profile.strip():
+        prof_name = active_profile.strip()
+        profiles_tbl = cfg.get("profiles")
+        if isinstance(profiles_tbl, dict) and isinstance(profiles_tbl.get(prof_name), dict):
+            ptbl = profiles_tbl[prof_name]
+            if isinstance(ptbl.get("model"), str) and ptbl["model"].strip():
+                raw_model = ptbl["model"]
+            if isinstance(ptbl.get("model_reasoning_effort"), str):
+                raw_effort = ptbl["model_reasoning_effort"]
+        prof_v2 = _parse_toml_dict_lenient(codex_home / f"{prof_name}.config.toml")
+        if isinstance(prof_v2.get("model"), str) and prof_v2["model"].strip():
+            raw_model = prof_v2["model"]
+        if isinstance(prof_v2.get("model_reasoning_effort"), str):
+            raw_effort = prof_v2["model_reasoning_effort"]
+
+    cache_file = codex_home / "models_cache.json"
+    if cache_file.is_file():
+        try:
+            payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+        models = (
+            payload.get("models")
+            if isinstance(payload, dict)
+            else (payload if isinstance(payload, list) else None)
+        )
+        if isinstance(models, list):
+            for item in models:
+                if not isinstance(item, dict):
+                    continue
+                slug = str(
+                    item.get("slug") or item.get("id") or item.get("model") or ""
+                ).strip()
+                if not slug:
+                    continue
+                vis = str(item.get("visibility") or "list").strip().lower()
+                desc = str(
+                    item.get("description") or item.get("display_name") or ""
+                ).strip()
+                raw_ctx = item.get("context_window") or item.get("max_input_tokens")
+                ctx = int(raw_ctx) if isinstance(raw_ctx, int) and raw_ctx > 0 else 272_000
+                def_eff = str(item.get("default_reasoning_level") or "high").strip().lower()
+                lvls: list[str] = []
+                raw_lvls = item.get("supported_reasoning_levels")
+                if isinstance(raw_lvls, list):
+                    for lv in raw_lvls:
+                        if isinstance(lv, dict) and isinstance(lv.get("effort"), str):
+                            lvls.append(lv["effort"].strip().lower())
+                        elif isinstance(lv, str) and lv.strip():
+                            lvls.append(lv.strip().lower())
+                meta = CodexModelMeta(
+                    slug=slug,
+                    description=desc or "Available in local Codex CLI",
+                    context_window=ctx,
+                    default_reasoning_level=def_eff,
+                    supported_reasoning_levels=tuple(lvls),
+                    visibility=vis,
+                )
+                state.models_by_slug[slug] = meta
+                if vis not in {"hide", "hidden", "none"}:
+                    state.visible_models.append((slug, meta.description))
+
+    migrated_model = state.migrate_slug(raw_model) if raw_model else None
+    if migrated_model:
+        state.configured_model = migrated_model
+    elif state.visible_models:
+        # When `config.toml` omits `model`, Codex uses its server-pushed top default in `models_cache.json`
+        state.configured_model = state.visible_models[0][0]
+
+    if raw_effort and raw_effort.strip():
+        state.configured_reasoning_effort = raw_effort.strip().lower()
+
+    return state
+
+
+def resolve_codex_model_and_effort(
+    requested_model: str | None,
+    requested_effort: str | None,
+) -> tuple[str | None, str | None, int]:
+    """Normalize a Codex CLI model override and clamp reasoning effort to what that model supports."""
+    state = probe_codex_local_state()
+    effective_model = (
+        state.migrate_slug(requested_model)
+        if (requested_model and requested_model != "default")
+        else None
+    )
+    lookup_slug = effective_model or state.configured_model
+    meta = state.models_by_slug.get(lookup_slug or "")
+    ctx_window = meta.context_window if meta else 272_000
+
+    eff = (requested_effort or "").strip().lower()
+    if not eff or eff == "off":
+        return effective_model, None, ctx_window
+
+    if meta and meta.supported_reasoning_levels:
+        supported = list(meta.supported_reasoning_levels)
+        if eff in supported:
+            return effective_model, eff, ctx_window
+        rank_order = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        if eff in rank_order:
+            target_idx = rank_order.index(eff)
+            # Pick closest <= target_idx, else first supported
+            lower_or_eq = [
+                s for s in supported if s in rank_order and rank_order.index(s) <= target_idx
+            ]
+            if lower_or_eq:
+                return effective_model, lower_or_eq[-1], ctx_window
+        return effective_model, supported[-1], ctx_window
+
+    if eff in {"low", "medium", "high", "xhigh", "max"}:
+        return effective_model, eff, ctx_window
+    return effective_model, None, ctx_window
 
 
 def probe_local_cli_configured_model(harness_provider: str) -> str | None:
@@ -355,16 +746,7 @@ def probe_local_cli_configured_model(harness_provider: str) -> str | None:
     prov = harness_provider.strip().lower()
     home = Path.home()
     if prov == "codex":
-        codex_home = Path(os.getenv("CODEX_HOME") or (home / ".codex"))
-        codex_cfg = codex_home / "config.toml"
-        if codex_cfg.is_file():
-            try:
-                raw = codex_cfg.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                return None
-            match = re.search(r'^\s*model\s*=\s*["\']([^"\']+)["\']', raw, re.MULTILINE)
-            if match:
-                return match.group(1).strip()
+        return probe_codex_local_state().configured_model
     elif prov == "claude":
         claude_cfg = home / ".claude" / "settings.json"
         if claude_cfg.is_file():
@@ -374,6 +756,21 @@ def probe_local_cli_configured_model(harness_provider: str) -> str | None:
                 return None
             if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
                 return parsed["model"].strip()
+    elif prov == "pi":
+        pi_dir = Path(os.getenv("PI_CODING_AGENT_DIR") or (home / ".pi" / "agent"))
+        pi_cfg = pi_dir / "settings.json"
+        if pi_cfg.is_file():
+            try:
+                parsed = json.loads(pi_cfg.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+            if isinstance(parsed, dict):
+                dm = str(parsed.get("defaultModel") or "").strip()
+                dp = str(parsed.get("defaultProvider") or "").strip()
+                if dm and dp and "/" not in dm:
+                    return f"{dp}/{dm}"
+                if dm:
+                    return dm
     return None
 
 
@@ -384,27 +781,7 @@ def probe_local_cli_cached_models(harness_provider: str) -> list[tuple[str, str]
     discovered: list[tuple[str, str]] = []
 
     if prov == "codex":
-        codex_home = Path(os.getenv("CODEX_HOME") or (home / ".codex"))
-        cache_file = codex_home / "models_cache.json"
-        if cache_file.is_file():
-            try:
-                payload = json.loads(cache_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                payload = {}
-            models = payload.get("models") if isinstance(payload, dict) else None
-            if isinstance(models, list):
-                for item in models:
-                    if not isinstance(item, dict):
-                        continue
-                    if item.get("visibility") == "hide":
-                        continue
-                    slug = str(item.get("slug") or item.get("id") or "").strip()
-                    if not slug:
-                        continue
-                    desc = str(
-                        item.get("description") or item.get("display_name") or ""
-                    ).strip()
-                    discovered.append((slug, desc or "Available in local Codex CLI"))
+        return list(probe_codex_local_state().visible_models)
 
     elif prov == "claude":
         claude_cfg = home / ".claude" / "settings.json"
@@ -436,16 +813,23 @@ def probe_local_cli_cached_models(harness_provider: str) -> list[tuple[str, str]
 def list_cli_harness_models(harness_provider: str) -> list[tuple[ModelSpec, str]]:
     """Return selectable `(ModelSpec, description)` entries for a local CLI harness."""
     prov = harness_provider.strip().lower()
-    configured_default = probe_local_cli_configured_model(prov)
-    cached_live = probe_local_cli_cached_models(prov)
+    codex_state = probe_codex_local_state() if prov == "codex" else None
+    configured_default = (
+        codex_state.configured_model
+        if codex_state is not None
+        else probe_local_cli_configured_model(prov)
+    )
+    cached_live = (
+        list(codex_state.visible_models)
+        if codex_state is not None
+        else probe_local_cli_cached_models(prov)
+    )
     entries: list[tuple[ModelSpec, str]] = []
     seen: set[str] = set()
 
     base_catalog = list(
         CLI_HARNESS_MODEL_CATALOG.get(prov, (("default", "CLI default"),))
     )
-    # Put `default` first, then live models discovered from the user's local CLI cache/config,
-    # then standard fallback presets!
     catalog: list[tuple[str, str]] = []
     if base_catalog and base_catalog[0][0] == "default":
         catalog.append(base_catalog[0])
@@ -455,11 +839,11 @@ def list_cli_harness_models(harness_provider: str) -> list[tuple[ModelSpec, str]
         fallback_rest = base_catalog
 
     if configured_default:
-        catalog.append(
-            (configured_default, f"Configured default in local {prov} settings")
-        )
+        catalog.append((configured_default, f"Default in {prov} config"))
     catalog.extend(cached_live)
-    catalog.extend(fallback_rest)
+    # Only append hardcoded legacy Codex presets when local `models_cache.json` had no live models
+    if not (prov == "codex" and cached_live):
+        catalog.extend(fallback_rest)
 
     # For agy / opencode, dynamically query `<cli> models` if installed!
     if prov == "agy":
@@ -490,6 +874,28 @@ def list_cli_harness_models(harness_provider: str) -> list[tuple[ModelSpec, str]
                         catalog = [catalog[0], *live_agy, *fallback_rest]
             except (OSError, subprocess.TimeoutExpired):
                 pass
+    elif prov == "pi":
+        ok, exe = is_cli_harness_installed("pi")
+        if ok and exe:
+            try:
+                res = subprocess.run(
+                    [exe, "--offline", "--list-models"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                if res.returncode == 0:
+                    for ln in res.stdout.splitlines()[:25]:
+                        parts = ln.strip().split()
+                        if (
+                            len(parts) >= 2
+                            and parts[0].lower() != "provider"
+                            and not parts[0].startswith("-")
+                        ):
+                            catalog.append((f"{parts[0]}/{parts[1]}", "Pi catalog"))
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     elif prov == "opencode":
         ok, exe = is_cli_harness_installed("opencode")
         if ok and exe:
@@ -513,15 +919,22 @@ def list_cli_harness_models(harness_provider: str) -> list[tuple[ModelSpec, str]
         if mid in seen:
             continue
         seen.add(mid)
+        ctx_win = 200_000
+        if codex_state is not None:
+            lookup_m = configured_default if mid == "default" else mid
+            if lookup_m and lookup_m in codex_state.models_by_slug:
+                ctx_win = codex_state.models_by_slug[lookup_m].context_window
+            else:
+                ctx_win = 272_000
         if mid == "default" and configured_default:
-            desc = f"CLI default (currently `{configured_default}` in local config)"
+            desc = f"CLI default (`{configured_default}`)"
         entries.append(
             (
                 ModelSpec(
                     backend="harness",
                     provider=prov,
                     model_id=mid,
-                    context_window=200_000,
+                    context_window=ctx_win,
                     role_hint="cli-harness",
                 ),
                 desc,
@@ -680,22 +1093,24 @@ def parse_model_spec(raw: str) -> ModelSpec:
             raise ValueError(
                 f"Unsupported local CLI harness '{prov}'. Valid harnesses: {valid}"
             )
+        mid_clean = model_id.strip() or "default"
+        ctx_win = 200_000
+        if prov_norm == "codex":
+            cstate = probe_codex_local_state()
+            lookup_m = cstate.configured_model if mid_clean == "default" else cstate.migrate_slug(mid_clean)
+            meta = cstate.models_by_slug.get(lookup_m or "")
+            ctx_win = meta.context_window if meta else 272_000
         return ModelSpec(
             backend="harness",
             provider=prov_norm,
-            model_id=model_id.strip() or "default",
-            context_window=200_000,
+            model_id=mid_clean,
+            context_window=ctx_win,
             role_hint="cli-harness",
         )
 
-    if lower_tok in {"codex", "opencode", "agy"}:
-        return ModelSpec(
-            backend="harness",
-            provider=lower_tok,
-            model_id="default",
-            context_window=200_000,
-            role_hint="cli-harness",
-        )
+    if lower_tok in set(SUPPORTED_CLI_HARNESSES) | set(_CLI_HARNESS_ALIASES):
+        norm = _CLI_HARNESS_ALIASES.get(lower_tok, lower_tok)
+        return parse_model_spec(f"harness::{norm}")
 
     if "/" in token:
         provider, model_id = token.split("/", 1)
@@ -733,6 +1148,22 @@ def parse_model_spec(raw: str) -> ModelSpec:
 
     if lower_tok.startswith("claude-") or lower_tok in {"sonnet", "opus", "haiku"}:
         return parse_model_spec(f"anthropic/{token}")
+
+    # Route local Codex CLI model slugs (e.g. `gpt-6.3-astra`, `gpt-6.2-sol`) to `harness::codex/<slug>`
+    # when no direct OpenAI API key is set and local `codex` CLI is installed!
+    codex_state = probe_codex_local_state()
+    migrated_tok = codex_state.migrate_slug(token) or token
+    if (
+        migrated_tok in codex_state.models_by_slug
+        or token == codex_state.configured_model
+    ):
+        oa_key, _ = resolve_api_credentials(
+            ModelSpec(backend="api", provider="openai", model_id=migrated_tok)
+        )
+        codex_installed, _ = is_cli_harness_installed("codex")
+        if not oa_key and codex_installed:
+            return parse_model_spec(f"harness::codex/{migrated_tok}")
+
     if lower_tok.startswith(("gpt-", "o1", "o3", "o4", "codex-")):
         return parse_model_spec(f"openai/{token}")
     if lower_tok.startswith("gemini-"):
@@ -787,14 +1218,21 @@ def discover_available_models(
                 seen.add(spec.spec_id)
                 discovered.append((spec, "direct-api"))
 
+    codex_state: CodexLocalState | None = None
     for harness_prov in SUPPORTED_CLI_HARNESSES:
         found, bin_path = is_cli_harness_installed(harness_prov)
         if found:
+            ctx_win = 200_000
+            if harness_prov == "codex":
+                codex_state = codex_state or probe_codex_local_state()
+                def_m = codex_state.configured_model
+                meta = codex_state.models_by_slug.get(def_m or "")
+                ctx_win = meta.context_window if meta else 272_000
             spec = ModelSpec(
                 backend="harness",
                 provider=harness_prov,
                 model_id="default",
-                context_window=200_000,
+                context_window=ctx_win,
                 role_hint="cli-harness",
             )
             if spec.spec_id not in seen:
@@ -811,7 +1249,7 @@ class HarnessConfig:
     master: ModelSpec
     peers: list[ModelSpec] = field(default_factory=list)
     reasoning_effort: str = "high"
-    collab_mode: str = "consult"
+    collab_mode: str = "coexplore"
     pinned_packages: list[str] = field(default_factory=list)
     hpc_profile_path: str | None = None
     show_thinking: bool = True
@@ -836,38 +1274,33 @@ class HarnessConfig:
 def select_default_master_and_peers(
     *, auth_path: Path | None = None
 ) -> tuple[ModelSpec, list[ModelSpec]]:
-    """Choose best default Master model and multi-provider Peer pool from environment."""
+    """Auto-load Master + 1 complementary Peer from locally installed agent harnesses or ready APIs."""
     available = [
         spec for spec, _reason in discover_available_models(auth_path=auth_path)
     ]
     api_specs = [s for s in available if s.backend == "api"]
     harness_specs = [s for s in available if s.backend == "harness"]
+    authed_harness_specs = [
+        s for s in harness_specs if is_cli_harness_authenticated(s.provider)
+    ]
+    ready_harnesses = authed_harness_specs if authed_harness_specs else harness_specs
 
     master: ModelSpec
+    peers: list[ModelSpec] = []
     if api_specs:
         master = api_specs[0]
-    elif harness_specs:
-        master = harness_specs[0]
+        for candidate in api_specs[1:]:
+            if candidate.provider != master.provider:
+                peers.append(candidate)
+                break
+    elif ready_harnesses:
+        master = ready_harnesses[0]
+        for candidate in ready_harnesses[1:]:
+            if candidate.provider != master.provider:
+                peers.append(candidate)
+                break
     else:
         master = DEFAULT_PRIMARY_MODEL_BY_PROVIDER["anthropic"]
-
-    peers: list[ModelSpec] = []
-    seen_providers = {master.provider}
-    if api_specs:
-        for candidate in api_specs:
-            if candidate.provider not in seen_providers:
-                seen_providers.add(candidate.provider)
-                peers.append(candidate)
-    else:
-        # Pure local CLI-harness mode: include other installed CLI harnesses (`codex`, `claude`, `agy`)
-        # so `/council` works out of the box without API keys!
-        for candidate in harness_specs:
-            if (
-                candidate.provider in {"codex", "claude", "agy"}
-                and candidate.provider not in seen_providers
-            ):
-                seen_providers.add(candidate.provider)
-                peers.append(candidate)
     return master, peers
 
 

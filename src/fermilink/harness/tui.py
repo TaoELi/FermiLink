@@ -1,16 +1,18 @@
-"""Interactive Pi-like terminal UI, scientific cartoon animations, Markdown styling, and status footer."""
+"""Interactive Pi-like terminal UI: dedicated separated input box, live steering, clickable gray procedure boxes, and status footer."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import builtins
+from dataclasses import dataclass, field
+import io
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from fermilink import __version__
 from fermilink.harness.backends import BackendError
@@ -19,12 +21,14 @@ from fermilink.harness.config import (
     is_cli_harness_installed,
     load_harness_config,
     parse_model_spec,
+    probe_local_cli_configured_model,
     resolve_api_credentials,
 )
 from fermilink.harness.formatting import StreamingMarkdownStyler
 from fermilink.harness.loop import HarnessRuntime
 from fermilink.harness.session import HarnessSession
 from fermilink.harness.types import (
+    SUPPORTED_COLLAB_MODES,
     SUPPORTED_REASONING_LEVELS,
     ChatMessage,
     StreamEvent,
@@ -33,6 +37,7 @@ from fermilink.harness.types import (
 from fermilink.harness.ui_widgets import (
     FermiCartoonAnimator,
     HarnessQuitRequested,
+    format_welcome_banner_text,
     is_real_tty,
     render_welcome_banner,
     terminal_width,
@@ -40,8 +45,32 @@ from fermilink.harness.ui_widgets import (
 )
 
 
+def _format_tool_call_one_line(tc: ToolCallBlock) -> str:
+    args = tc.arguments
+    if tc.name == "bash":
+        preview = f"$ {args.get('command', '')}"
+    elif tc.name in {"read", "write", "edit"}:
+        preview = str(args.get("path") or "")
+    elif tc.name == "job_wait":
+        parts = []
+        if args.get("pids"):
+            parts.append(f"pids={args['pids']}")
+        if args.get("slurm_jobs"):
+            parts.append(f"slurm={args['slurm_jobs']}")
+        preview = " ".join(parts)
+    elif tc.name == "web_search":
+        preview = str(args.get("fetch_url") or args.get("query") or "")
+    elif tc.name == "peer_agents":
+        mode = args.get("mode", "consult")
+        preview = f"[{mode}] {str(args.get('prompt') or '')[:64]}"
+    else:
+        preview = str(args)[:72]
+    preview_clean = " ".join(preview.split())[:88]
+    return f"▸ {tc.name} {preview_clean}".rstrip()
+
+
 class TerminalStreamRenderer:
-    """ANSI renderer combining `StreamingMarkdownStyler` (gray thinking + syntax code) and cartoons."""
+    """Inline ANSI renderer combining `StreamingMarkdownStyler` (gray procedure gutter + syntax code) and cartoons."""
 
     def __init__(
         self,
@@ -68,29 +97,11 @@ class TerminalStreamRenderer:
             self.animator.pause_and_clear()
 
     def _format_tool_header(self, tc: ToolCallBlock) -> str:
-        args = tc.arguments
-        if tc.name == "bash":
-            preview = f"$ {args.get('command', '')}"
-        elif tc.name in {"read", "write", "edit"}:
-            preview = str(args.get("path") or "")
-        elif tc.name == "job_wait":
-            parts = []
-            if args.get("pids"):
-                parts.append(f"pids={args['pids']}")
-            if args.get("slurm_jobs"):
-                parts.append(f"slurm={args['slurm_jobs']}")
-            preview = " ".join(parts)
-        elif tc.name == "web_search":
-            preview = str(args.get("fetch_url") or args.get("query") or "")
-        elif tc.name == "peer_agents":
-            mode = args.get("mode", "consult")
-            preview = f"[{mode}] {str(args.get('prompt') or '')[:64]}"
-        else:
-            preview = str(args)[:72]
-        preview_one_line = " ".join(preview.split())[:88]
+        one_line = _format_tool_call_one_line(tc)
+        _, _, rest = one_line.partition(tc.name)
         return (
-            f"{self._c('1;38;5;78')}▸ {tc.name}{self._c('0')} "
-            f"{self._c('38;5;117')}{preview_one_line}{self._c('0')}"
+            f"{self._c('1;38;5;78')}▸ {tc.name}{self._c('0')}"
+            f"{self._c('38;5;117')}{rest}{self._c('0')}"
         )
 
     def handle_event(self, event: StreamEvent) -> None:
@@ -145,7 +156,7 @@ class TerminalStreamRenderer:
                     )
                 self.out.flush()
             if self.animator is not None:
-                self.animator.resume("thinking", f"Thinking [{self.master_label}]")
+                self.animator.resume("thinking", f"Reasoning [{self.master_label}]")
 
         elif event.kind == "status":
             if not event.text:
@@ -188,9 +199,38 @@ def _check_master_readiness(runtime: HarnessRuntime) -> str | None:
     if not key:
         return (
             f"No API key configured for `{master.provider}`. "
-            "Run `/login` to enter an API key, or `/model` to select `harness::codex` / `harness::claude` / `harness::agy`."
+            "Run `/login` or `/local`, or `/model` to select an installed CLI harness."
         )
     return None
+
+
+def _format_master_banner_label(runtime: HarnessRuntime) -> str:
+    master = runtime.config.master
+    base = master.display_label
+    if master.backend == "harness" and master.model_id == "default":
+        detected = probe_local_cli_configured_model(master.provider)
+        if detected:
+            return f"{base} ({detected})"
+    return base
+
+
+def _format_peers_and_pkg_summary(runtime: HarnessRuntime) -> tuple[str, str]:
+    if runtime.config.peers and runtime.config.collab_mode != "off":
+        peer_labels = ", ".join(p.display_label for p in runtime.config.peers[:2])
+        if len(runtime.config.peers) > 2:
+            peer_labels += f", +{len(runtime.config.peers) - 2}"
+        peer_note = (
+            f"{len(runtime.config.peers)} active "
+            f"({runtime.config.collab_mode}: {peer_labels})"
+        )
+    else:
+        peer_note = "off"
+    pkg_note = (
+        ",".join(runtime.active_package_ids[:3])
+        if runtime.active_package_ids
+        else "off"
+    )
+    return peer_note, pkg_note
 
 
 def _print_compact_turn_footer(runtime: HarnessRuntime, *, use_color: bool) -> None:
@@ -202,15 +242,15 @@ def _print_compact_turn_footer(runtime: HarnessRuntime, *, use_color: bool) -> N
     print(f"{dim}  ↳ {compact}{rst}")
 
 
-def _run_user_shell_escape(
+def _execute_user_shell_escape(
     raw_input: str,
     *,
     runtime: HarnessRuntime,
-) -> None:
+) -> str:
     silent_context = raw_input.startswith("!!")
     shell_cmd = raw_input[2:].strip() if silent_context else raw_input[1:].strip()
     if not shell_cmd:
-        return
+        return ""
     completed = subprocess.run(
         shell_cmd,
         shell=True,
@@ -220,10 +260,11 @@ def _run_user_shell_escape(
         check=False,
     )
     combined = ((completed.stdout or "") + (completed.stderr or "")).strip()
+    lines: list[str] = []
     if combined:
-        print(combined)
+        lines.append(combined)
     if completed.returncode != 0:
-        print(f"[Exit code {completed.returncode}]")
+        lines.append(f"[Exit code {completed.returncode}]")
     if not silent_context:
         snippet = combined[:8000] if combined else "(no output)"
         runtime.session.append_message(
@@ -235,22 +276,17 @@ def _run_user_shell_escape(
                 ),
             )
         )
+    return "\n".join(lines)
 
 
-def _build_async_prompt_toolkit_reader(
-    runtime: HarnessRuntime,
-) -> Callable[[], Awaitable[str]] | None:
-    """Build native async `prompt_toolkit` prompt with pinned bottom status bar & hotkeys."""
-    if not is_real_tty():
-        return None
+def _run_user_shell_escape(raw_input: str, *, runtime: HarnessRuntime) -> None:
+    out = _execute_user_shell_escape(raw_input, runtime=runtime)
+    if out:
+        print(out)
 
-    try:
-        from prompt_toolkit import PromptSession
-        from prompt_toolkit.completion import Completer, Completion
-        from prompt_toolkit.formatted_text import ANSI
-        from prompt_toolkit.key_binding import KeyBindings
-    except Exception:
-        return None
+
+def _build_harness_completer(runtime: HarnessRuntime):
+    from prompt_toolkit.completion import Completer, Completion
 
     class _HarnessCompleter(Completer):
         def get_completions(self, document, complete_event):
@@ -262,7 +298,7 @@ def _build_async_prompt_toolkit_reader(
                         yield Completion(
                             cmd_name,
                             start_position=-len(text),
-                            display_meta=desc[:58],
+                            display_meta=desc[:42],
                         )
                 return
 
@@ -293,10 +329,27 @@ def _build_async_prompt_toolkit_reader(
                             start_position=-len(word),
                         )
 
+    return _HarnessCompleter()
+
+
+def _build_async_prompt_toolkit_reader(
+    runtime: HarnessRuntime,
+) -> Callable[[], Awaitable[str]] | None:
+    """Build inline async `prompt_toolkit` prompt with separated rule, pinned status bar & hotkeys."""
+    if not is_real_tty():
+        return None
+
+    try:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.formatted_text import ANSI
+        from prompt_toolkit.key_binding import KeyBindings
+    except Exception:
+        return None
+
     kb = KeyBindings()
 
     @kb.add("s-tab")
-    def _cycle_thinking(event) -> None:
+    def _cycle_reasoning(event) -> None:
         idx = SUPPORTED_REASONING_LEVELS.index(runtime.config.reasoning_effort)
         runtime.config.reasoning_effort = SUPPORTED_REASONING_LEVELS[
             (idx + 1) % len(SUPPORTED_REASONING_LEVELS)
@@ -309,9 +362,16 @@ def _build_async_prompt_toolkit_reader(
         event.current_buffer.text = "/model"
         event.current_buffer.validate_and_handle()
 
-    @kb.add("c-z")
-    def _quit_on_ctrl_z(event) -> None:
-        event.app.exit(exception=HarnessQuitRequested())
+    ctrl_z_quits = os.getenv("FERMILINK_CTRL_Z_QUIT", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if ctrl_z_quits:
+
+        @kb.add("c-z")
+        def _quit_on_ctrl_z(event) -> None:
+            event.app.exit(exception=HarnessQuitRequested())
 
     def _bottom_toolbar():
         width = max(60, terminal_width() - 2)
@@ -320,17 +380,708 @@ def _build_async_prompt_toolkit_reader(
 
     try:
         pt_session: PromptSession[str] = PromptSession(
-            completer=_HarnessCompleter(),
+            completer=_build_harness_completer(runtime),
+            complete_while_typing=True,
             bottom_toolbar=_bottom_toolbar,
             key_bindings=kb,
+            enable_suspend=(not ctrl_z_quits),
         )
     except Exception:
         return None
 
     async def _read_prompt_async() -> str:
-        return await pt_session.prompt_async(ANSI("\033[1;36mfermilink❯\033[0m "))
+        rule_w = max(40, min(88, terminal_width() - 2))
+        sep = "\033[38;5;239m" + ("─" * rule_w) + "\033[0m\n"
+        return await pt_session.prompt_async(
+            ANSI(f"{sep}\033[1;36mfermilink❯\033[0m ")
+        )
 
     return _read_prompt_async
+
+
+def _normalize_accidental_cli_flags(line: str) -> str:
+    """Translate CLI flags accidentally pasted at the interactive prompt."""
+    if line.startswith(("-m ", "--model ")):
+        _, _, rest = line.partition(" ")
+        return f"/model {rest.strip()}"
+    if line.startswith(("--thinking ", "--reasoning ")):
+        _, _, rest = line.partition(" ")
+        return f"/reasoning {rest.strip()}"
+    if line in ("--help", "-h"):
+        return "/help"
+    return line
+
+
+def _slash_command_uses_raw_tty_picker(stripped_cmd: str) -> bool:
+    """Return True if `stripped_cmd` may open an interactive raw-TTY selector or prompt."""
+    parts = stripped_cmd.split()
+    if not parts:
+        return False
+    head = parts[0].lower()
+    if head in {"/resume"}:
+        return True
+    if head in {"/model", "/backend"}:
+        return len(parts) == 1 or parts[1].lower() in {
+            "local",
+            "anthropic",
+            "openai",
+            "gemini",
+            "deepseek",
+            "openrouter",
+            "codex",
+            "claude",
+            "agy",
+            "pi",
+            "opencode",
+            "harness::codex",
+            "harness::claude",
+            "harness::agy",
+            "harness::pi",
+            "harness::opencode",
+        }
+    if head in {"/peers", "/agents", "/collab", "/reasoning", "/thinking", "/pkg", "/login", "/local"}:
+        return len(parts) == 1
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Pi-Style Split-Pane Interactive TUI:
+#   - Dedicated bordered bottom input box (always live during reasoning!)
+#   - Anytime mid-reasoning steering (`Enter` while agent is working)
+#   - Clickable gray procedure boxes (click or `Ctrl+O` to collapse/expand)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _TranscriptBlock:
+    kind: str  # "banner" | "user" | "procedure" | "assistant" | "system"
+    block_id: int = 0
+    raw_text: str = ""
+    rendered_ansi: str = ""
+    thinking_text: str = ""
+    tool_steps: list[str] = field(default_factory=list)
+    collapsed: bool = False
+    is_steered: bool = False
+    dirty: bool = True
+
+    def summary_label(self) -> str:
+        parts: list[str] = []
+        t_len = len(self.thinking_text.strip())
+        if t_len > 0:
+            t_lines = len(self.thinking_text.strip().splitlines())
+            parts.append(f"reasoning ({t_lines} ln)")
+        if self.tool_steps:
+            parts.append(f"{len(self.tool_steps)} step(s)")
+        return " + ".join(parts) if parts else "procedure"
+
+
+def _render_markdown_to_ansi(markdown_text: str) -> str:
+    buf = io.StringIO()
+    styler = StreamingMarkdownStyler(buf, use_color=True)
+    styler.write_text_delta(markdown_text)
+    styler.finish()
+    return buf.getvalue().rstrip("\n")
+
+
+async def _run_split_pane_scientific_tui(
+    runtime: HarnessRuntime,
+    *,
+    initial_prompt: str | None = None,
+) -> int:
+    """Run FermiLink's Pi-style split-pane TUI with dedicated input box, live steering & clickable procedure boxes."""
+    from prompt_toolkit.application import Application, in_terminal
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.data_structures import Point
+    from prompt_toolkit.formatted_text import ANSI, to_formatted_text
+    from prompt_toolkit.history import InMemoryHistory
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import (
+        BufferControl,
+        CompletionsMenu,
+        Float,
+        FloatContainer,
+        FormattedTextControl,
+        HSplit,
+        Layout,
+        VSplit,
+        Window,
+    )
+    from prompt_toolkit.mouse_events import MouseEventType
+    from prompt_toolkit.styles import Style
+
+    ctrl_z_quits = os.getenv("FERMILINK_CTRL_Z_QUIT", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+    blocks: list[_TranscriptBlock] = []
+    proc_seq = 0
+    scroll_state = {"auto_follow": True, "cursor_line": 0, "total_lines": 1}
+    app_ref: list[Application[Any] | None] = [None]
+    active_turn_task: asyncio.Task[None] | None = None
+    command_queue: asyncio.Queue[str] = asyncio.Queue()
+    status_state = {"busy": False, "label": ""}
+
+    def _refresh_banner_block() -> _TranscriptBlock:
+        peer_note, pkg_note = _format_peers_and_pkg_summary(runtime)
+        banner_ansi = format_welcome_banner_text(
+            version=__version__,
+            master_label=_format_master_banner_label(runtime),
+            effort=runtime.config.reasoning_effort,
+            peers_summary=peer_note,
+            pkg_summary=pkg_note,
+            warning=_check_master_readiness(runtime),
+            show_tuning_guide=True,
+            use_color=True,
+        )
+        return _TranscriptBlock(
+            kind="banner",
+            raw_text=banner_ansi,
+            rendered_ansi=banner_ansi,
+            dirty=False,
+        )
+
+    blocks.append(_refresh_banner_block())
+
+    def _invalidate() -> None:
+        if app_ref[0] is not None:
+            app_ref[0].invalidate()
+
+    def _scroll_by(delta: int) -> None:
+        total = max(1, scroll_state["total_lines"])
+        cur = (
+            total - 1
+            if scroll_state["auto_follow"]
+            else scroll_state["cursor_line"]
+        )
+        nxt = max(0, min(total - 1, cur + delta))
+        scroll_state["cursor_line"] = nxt
+        scroll_state["auto_follow"] = nxt >= total - 2
+        _invalidate()
+
+    def _scroll_handler(mouse_event) -> object:
+        if mouse_event.event_type == MouseEventType.SCROLL_UP:
+            _scroll_by(-4)
+            return None
+        if mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+            _scroll_by(4)
+            return None
+        return NotImplemented
+
+    def _make_proc_mouse_handler(blk: _TranscriptBlock):
+        def _handler(mouse_event) -> object:
+            if mouse_event.event_type == MouseEventType.MOUSE_UP:
+                blk.collapsed = not blk.collapsed
+                _invalidate()
+                return None
+            return _scroll_handler(mouse_event)
+
+        return _handler
+
+    def _append_fragments_with_handler(
+        target: list[Any], ansi_str: str, handler: Callable[[Any], object]
+    ) -> None:
+        for frag in to_formatted_text(ANSI(ansi_str)):
+            style_str, txt = frag[0], frag[1]
+            target.append((style_str, txt, handler))
+
+    def _build_transcript_fragments() -> list[Any]:
+        frags: list[Any] = []
+        width = max(56, min(104, terminal_width() - 4))
+
+        for blk in blocks:
+            if blk.kind == "banner":
+                _append_fragments_with_handler(frags, blk.rendered_ansi + "\n\n", _scroll_handler)
+
+            elif blk.kind == "user":
+                badge = "⚡ Steer ❯" if blk.is_steered else "fermilink❯"
+                style = "class:steer-prompt" if blk.is_steered else "class:user-prompt"
+                frags.append(("class:user-rule", "  " + ("┄" * min(72, width)) + "\n", _scroll_handler))
+                frags.append((style, f"  {badge} ", _scroll_handler))
+                frags.append(("class:user-text", blk.raw_text.strip() + "\n\n", _scroll_handler))
+
+            elif blk.kind == "procedure":
+                if not runtime.config.show_thinking and not blk.tool_steps:
+                    continue
+                p_handler = _make_proc_mouse_handler(blk)
+                arrow = "▸" if blk.collapsed else "▾"
+                action_hint = "click or Ctrl+O to expand" if blk.collapsed else "click or Ctrl+O to hide"
+                summary = blk.summary_label()
+                head_core = f"─ {arrow} 💭 Procedure #{blk.block_id}: {summary}  [{action_hint}] "
+                pad_len = max(2, width - len(head_core) - 4)
+                top_bar = f"  ╭{head_core}{'─' * pad_len}╮\n"
+                frags.append(("class:proc-header", top_bar, p_handler))
+
+                if not blk.collapsed:
+                    if runtime.config.show_thinking and blk.thinking_text.strip():
+                        for tline in blk.thinking_text.strip().splitlines():
+                            frags.append(("class:proc-border", "  │ ", p_handler))
+                            frags.append(("class:proc-thinking", tline + "\n", p_handler))
+                    for sline in blk.tool_steps:
+                        frags.append(("class:proc-border", "  │ ", p_handler))
+                        frags.append(("class:proc-tool", sline + "\n", p_handler))
+                    bot_bar = f"  ╰{'─' * (len(head_core) + pad_len)}╯\n"
+                    frags.append(("class:proc-border", bot_bar, p_handler))
+                frags.append(("", "\n", _scroll_handler))
+
+            elif blk.kind == "assistant":
+                if not blk.raw_text.strip():
+                    continue
+                if blk.dirty:
+                    blk.rendered_ansi = _render_markdown_to_ansi(blk.raw_text)
+                    blk.dirty = False
+                _append_fragments_with_handler(
+                    frags, blk.rendered_ansi + "\n\n", _scroll_handler
+                )
+
+            elif blk.kind == "system":
+                if blk.raw_text.strip():
+                    _append_fragments_with_handler(
+                        frags, blk.raw_text.rstrip() + "\n\n", _scroll_handler
+                    )
+
+        total_newlines = sum(t[1].count("\n") for t in frags)
+        scroll_state["total_lines"] = max(1, total_newlines + 1)
+        if scroll_state["auto_follow"]:
+            scroll_state["cursor_line"] = max(0, scroll_state["total_lines"] - 1)
+        else:
+            scroll_state["cursor_line"] = min(
+                scroll_state["cursor_line"],
+                max(0, scroll_state["total_lines"] - 1),
+            )
+        return frags
+
+    def _get_transcript_cursor() -> Point:
+        return Point(x=0, y=max(0, scroll_state["cursor_line"]))
+
+    def _apply_fold_action(mode: str) -> None:
+        proc_blocks = [b for b in blocks if b.kind == "procedure"]
+        if not proc_blocks:
+            return
+        if mode == "fold_all":
+            target = True
+        elif mode == "fold_open":
+            target = False
+        else:
+            target = any(not b.collapsed for b in proc_blocks)
+        for b in proc_blocks:
+            b.collapsed = target
+        _invalidate()
+
+    input_history = InMemoryHistory()
+    input_buffer = Buffer(
+        completer=_build_harness_completer(runtime),
+        complete_while_typing=True,
+        history=input_history,
+        multiline=False,
+    )
+
+    def _status_strip_fragments() -> list[Any]:
+        w = max(56, terminal_width() - 2)
+        if status_state["busy"]:
+            lbl = status_state["label"] or f"Reasoning [{runtime.config.master.display_label}]..."
+            hint = "  (type below & press Enter anytime to steer • Ctrl+C abort • click gray box to fold)"
+            text = f"  (=◕‿◕=) ⚛ {lbl}{hint}"
+            return [("class:status-busy", text[:w])]
+        scroll_hint = (
+            ""
+            if scroll_state["auto_follow"]
+            else " • [Scrolled up — PgDn to follow]"
+        )
+        return [
+            (
+                "class:status-idle",
+                f"  Ready • click any gray Procedure box (or Ctrl+O) to hide/show{scroll_hint}"[:w],
+            )
+        ]
+
+    def _input_top_border() -> list[Any]:
+        w = max(56, terminal_width() - 4)
+        title = (
+            "─ ⚡ Steer Input (agent active — Enter to steer reasoning now) "
+            if status_state["busy"]
+            else "─ Input (Enter: send • / commands • @file • Shift+Tab: reasoning) "
+        )
+        fill = "─" * max(2, w - len(title))
+        style = "class:box-steer" if status_state["busy"] else "class:box-border"
+        return [(style, f"╭{title}{fill}╮")]
+
+    def _input_bottom_border() -> list[Any]:
+        w = max(56, terminal_width() - 4)
+        style = "class:box-steer" if status_state["busy"] else "class:box-border"
+        return [(style, f"╰{'─' * w}╯")]
+
+    def _footer_fragments() -> list[Any]:
+        w = max(60, terminal_width() - 2)
+        l1, l2 = runtime.format_footer_lines(width=w)
+        return [("class:footer", f" {l1}\n {l2}")]
+
+    transcript_window = Window(
+        content=FormattedTextControl(
+            _build_transcript_fragments,
+            get_cursor_position=_get_transcript_cursor,
+            show_cursor=False,
+            focusable=False,
+        ),
+        wrap_lines=True,
+    )
+
+    input_window = Window(
+        content=BufferControl(buffer=input_buffer),
+        height=1,
+        wrap_lines=True,
+    )
+
+    prompt_prefix_col = VSplit(
+        [
+            Window(
+                content=FormattedTextControl(
+                    lambda: [
+                        (
+                            "class:box-steer" if status_state["busy"] else "class:box-border",
+                            "│ ",
+                        ),
+                        (
+                            "class:steer-prompt" if status_state["busy"] else "class:input-prompt",
+                            "steer❯ " if status_state["busy"] else "fermilink❯ ",
+                        ),
+                    ]
+                ),
+                width=13,
+                height=1,
+            ),
+            input_window,
+            Window(
+                content=FormattedTextControl(
+                    lambda: [
+                        (
+                            "class:box-steer" if status_state["busy"] else "class:box-border",
+                            " │",
+                        )
+                    ]
+                ),
+                width=2,
+                height=1,
+            ),
+        ]
+    )
+
+    root_container = FloatContainer(
+        content=HSplit(
+            [
+                transcript_window,
+                Window(
+                    content=FormattedTextControl(_status_strip_fragments),
+                    height=1,
+                ),
+                Window(
+                    content=FormattedTextControl(_input_top_border),
+                    height=1,
+                ),
+                prompt_prefix_col,
+                Window(
+                    content=FormattedTextControl(_input_bottom_border),
+                    height=1,
+                ),
+                Window(
+                    content=FormattedTextControl(_footer_fragments),
+                    height=2,
+                ),
+            ]
+        ),
+        floats=[
+            Float(
+                xcursor=True,
+                ycursor=True,
+                content=CompletionsMenu(max_height=10, scroll_offset=1),
+            )
+        ],
+    )
+
+    kb = KeyBindings()
+
+    @kb.add("enter")
+    def _on_enter(event) -> None:
+        raw = input_buffer.text
+        stripped = _normalize_accidental_cli_flags(raw.strip())
+        input_buffer.reset(append_to_history=bool(stripped))
+        if not stripped:
+            return
+
+        # Anytime controls while an agent turn is actively reasoning/running!
+        if active_turn_task is not None and not active_turn_task.done():
+            low = stripped.lower()
+            if low.startswith("/fold"):
+                parts = low.split()
+                sub = parts[1] if len(parts) > 1 else "toggle"
+                _apply_fold_action(
+                    "fold_all"
+                    if sub in {"all", "hide", "collapse"}
+                    else ("fold_open" if sub in {"open", "show", "expand"} else "fold_toggle")
+                )
+                return
+            if low in {"/abort", "/stop", "/cancel"}:
+                runtime.request_abort()
+                blocks.append(
+                    _TranscriptBlock(kind="system", raw_text="  [Aborting active turn...]")
+                )
+                scroll_state["auto_follow"] = True
+                _invalidate()
+                return
+            if low in {"/quit", "/exit"}:
+                runtime.request_abort()
+                event.app.exit(result=0)
+                return
+
+            # Live mid-reasoning user steering!
+            blocks.append(
+                _TranscriptBlock(kind="user", raw_text=stripped, is_steered=True)
+            )
+            scroll_state["auto_follow"] = True
+            interrupted = runtime.steer_active_turn(stripped)
+            status_state["label"] = (
+                f"Incorporating live steering [{runtime.config.master.display_label}]..."
+                if interrupted
+                else f"Steering queued for next step [{runtime.config.master.display_label}]..."
+            )
+            _invalidate()
+            return
+
+        scroll_state["auto_follow"] = True
+        command_queue.put_nowait(stripped)
+
+    @kb.add("c-o")
+    @kb.add("c-t")
+    def _toggle_procedure_boxes(_event) -> None:
+        _apply_fold_action("fold_toggle")
+
+    @kb.add("s-tab")
+    def _cycle_reasoning_level(_event) -> None:
+        idx = SUPPORTED_REASONING_LEVELS.index(runtime.config.reasoning_effort)
+        runtime.config.reasoning_effort = SUPPORTED_REASONING_LEVELS[
+            (idx + 1) % len(SUPPORTED_REASONING_LEVELS)
+        ]
+        runtime.persist_config()
+        blocks[0] = _refresh_banner_block()
+        _invalidate()
+
+    @kb.add("c-l")
+    def _shortcut_model_picker(_event) -> None:
+        if active_turn_task is None or active_turn_task.done():
+            command_queue.put_nowait("/model")
+
+    @kb.add("pageup")
+    def _page_up(_event) -> None:
+        _scroll_by(-12)
+
+    @kb.add("pagedown")
+    def _page_down(_event) -> None:
+        _scroll_by(12)
+
+    @kb.add("c-c")
+    def _ctrl_c(event) -> None:
+        if active_turn_task is not None and not active_turn_task.done():
+            runtime.request_abort()
+            blocks.append(_TranscriptBlock(kind="system", raw_text="  [Interrupted]"))
+            _invalidate()
+        elif input_buffer.text:
+            input_buffer.reset()
+        else:
+            event.app.exit(result=0)
+
+    @kb.add("c-d")
+    def _ctrl_d(event) -> None:
+        if not input_buffer.text:
+            runtime.request_abort()
+            event.app.exit(result=0)
+
+    @kb.add("c-z")
+    def _ctrl_z(event) -> None:
+        if ctrl_z_quits or os.name == "nt":
+            runtime.request_abort()
+            event.app.exit(result=0)
+        else:
+            event.app.suspend_to_background()
+
+    style = Style.from_dict(
+        {
+            "user-rule": "#444c56",
+            "user-prompt": "bold #39c5cf",
+            "steer-prompt": "bold #f0b72f",
+            "user-text": "bold #e6edf3",
+            "proc-header": "#8b949e bg:#1c2128",
+            "proc-border": "#6e7681",
+            "proc-thinking": "italic #8b949e",
+            "proc-tool": "#7d8590",
+            "status-busy": "bold #58a6ff",
+            "status-idle": "#6e7681",
+            "box-border": "#3fb950",
+            "box-steer": "#d29922",
+            "input-prompt": "bold #39c5cf",
+            "footer": "#8b949e",
+        }
+    )
+
+    app: Application[int] = Application(
+        layout=Layout(root_container, focused_element=input_window),
+        key_bindings=kb,
+        style=style,
+        mouse_support=True,
+        full_screen=True,
+    )
+    app_ref[0] = app
+
+    async def _run_turn_into_transcript(prompt_text: str, *, show_user_bubble: bool = True) -> None:
+        if show_user_bubble:
+            blocks.append(_TranscriptBlock(kind="user", raw_text=prompt_text))
+        scroll_state["auto_follow"] = True
+        status_state["busy"] = True
+        status_state["label"] = f"Reasoning [{runtime.config.master.display_label}]..."
+
+        cur_proc: _TranscriptBlock | None = None
+        cur_asst: _TranscriptBlock | None = None
+
+        def _ensure_proc() -> _TranscriptBlock:
+            nonlocal cur_proc, cur_asst, proc_seq
+            if cur_proc is None:
+                proc_seq += 1
+                cur_proc = _TranscriptBlock(kind="procedure", block_id=proc_seq)
+                blocks.append(cur_proc)
+                cur_asst = None
+            return cur_proc
+
+        def _on_stream_event(ev: StreamEvent) -> None:
+            nonlocal cur_proc, cur_asst
+            if ev.kind == "thinking_delta" and ev.text:
+                p = _ensure_proc()
+                p.thinking_text += ev.text
+                status_state["label"] = f"Reasoning [{runtime.config.master.display_label}]..."
+                _invalidate()
+            elif ev.kind == "tool_call" and ev.tool_call is not None:
+                p = _ensure_proc()
+                line = _format_tool_call_one_line(ev.tool_call)
+                p.tool_steps.append(line)
+                status_state["label"] = f"Running {ev.tool_call.name}..."
+                _invalidate()
+            elif ev.kind == "tool_output" and ev.text:
+                p = _ensure_proc()
+                lines = ev.text.strip().splitlines()
+                for ln in lines[:4]:
+                    p.tool_steps.append(f"  {ln[:116]}")
+                if len(lines) > 4:
+                    p.tool_steps.append(f"  … (+{len(lines) - 4} lines)")
+                _invalidate()
+            elif ev.kind == "text_delta" and ev.text:
+                if cur_asst is None:
+                    cur_asst = _TranscriptBlock(kind="assistant", raw_text="")
+                    blocks.append(cur_asst)
+                    cur_proc = None
+                cur_asst.raw_text += ev.text
+                cur_asst.dirty = True
+                status_state["label"] = f"Responding [{runtime.config.master.display_label}]..."
+                _invalidate()
+            elif ev.kind == "status" and ev.text:
+                status_state["label"] = ev.text
+                _invalidate()
+            elif ev.kind == "error" and ev.text:
+                blocks.append(
+                    _TranscriptBlock(
+                        kind="system",
+                        raw_text=f"\033[1;38;5;203mError: {ev.text}\033[0m",
+                    )
+                )
+                _invalidate()
+
+        try:
+            await runtime.run_user_turn(prompt_text, on_event=_on_stream_event)
+        except BackendError as exc:
+            blocks.append(
+                _TranscriptBlock(
+                    kind="system",
+                    raw_text=f"\033[1;38;5;203mError: {exc}\033[0m",
+                )
+            )
+        finally:
+            status_state["busy"] = False
+            status_state["label"] = ""
+            _invalidate()
+
+    async def _dispatcher_loop() -> None:
+        nonlocal active_turn_task
+        if initial_prompt:
+            command_queue.put_nowait(_normalize_accidental_cli_flags(initial_prompt.strip()))
+
+        while True:
+            cmd_line = await command_queue.get()
+            if not cmd_line:
+                continue
+
+            if cmd_line.startswith("!"):
+                blocks.append(_TranscriptBlock(kind="user", raw_text=cmd_line))
+                out = await asyncio.to_thread(
+                    _execute_user_shell_escape, cmd_line, runtime=runtime
+                )
+                if out:
+                    blocks.append(_TranscriptBlock(kind="system", raw_text=out))
+                _invalidate()
+                continue
+
+            if cmd_line.startswith("/"):
+                emitted: list[str] = []
+                try:
+                    if _slash_command_uses_raw_tty_picker(cmd_line):
+                        async with in_terminal():
+                            res = await dispatch_slash_command(
+                                cmd_line, runtime=runtime, emit=emitted.append
+                            )
+                    else:
+                        res = await dispatch_slash_command(
+                            cmd_line, runtime=runtime, emit=emitted.append
+                        )
+                except HarnessQuitRequested:
+                    app.exit(result=0)
+                    return
+
+                blocks[0] = _refresh_banner_block()
+                if res.ui_action and res.ui_action.startswith("fold_"):
+                    _apply_fold_action(res.ui_action)
+                if emitted:
+                    blocks.append(
+                        _TranscriptBlock(kind="system", raw_text="\n".join(emitted))
+                    )
+                _invalidate()
+
+                if res.should_exit:
+                    app.exit(result=0)
+                    return
+                if res.followup_master_prompt:
+                    active_turn_task = asyncio.create_task(
+                        _run_turn_into_transcript(
+                            res.followup_master_prompt, show_user_bubble=False
+                        )
+                    )
+                    await active_turn_task
+                    active_turn_task = None
+                continue
+
+            active_turn_task = asyncio.create_task(
+                _run_turn_into_transcript(cmd_line, show_user_bubble=True)
+            )
+            await active_turn_task
+            active_turn_task = None
+
+    dispatch_task = asyncio.create_task(_dispatcher_loop())
+    try:
+        rc = await app.run_async()
+        return int(rc or 0)
+    except (EOFError, HarnessQuitRequested):
+        return 0
+    finally:
+        dispatch_task.cancel()
+        if active_turn_task is not None and not active_turn_task.done():
+            runtime.request_abort()
+            active_turn_task.cancel()
 
 
 async def _execute_agent_turn_with_sigint(
@@ -374,7 +1125,7 @@ async def _execute_agent_turn_with_sigint(
         except ValueError:
             prev_handler = None
 
-    animator.start("thinking", f"Thinking [{runtime.config.master.display_label}]")
+    animator.start("thinking", f"Reasoning [{runtime.config.master.display_label}]")
     try:
         await runtime.run_user_turn(
             prompt_text,
@@ -412,41 +1163,73 @@ async def _execute_agent_turn_with_sigint(
                 pass
 
 
-def _normalize_accidental_cli_flags(stripped: str) -> str:
-    """Convert accidental `--model ...` typed at the interactive prompt into `/model ...`."""
-    if stripped == "--model" or stripped.startswith("--model "):
-        rest = stripped[len("--model") :].strip()
-        return f"/model {rest}".strip()
-    if stripped.startswith("--model="):
-        rest = stripped[len("--model=") :].strip()
-        return f"/model {rest}".strip()
-    return stripped
-
-
 async def run_interactive_harness_async(
     runtime: HarnessRuntime,
     *,
     initial_prompt: str | None = None,
     one_shot: bool = False,
+    tui_mode: str | None = None,
 ) -> int:
-    """Run the main FermiLink interactive terminal loop (or single `-p` prompt turn)."""
+    """Main interactive scientific TUI loop (or single-shot `-p` execution)."""
     use_color = use_ansi_colors()
 
     if one_shot and initial_prompt is not None:
+        stripped_once = initial_prompt.strip()
+        if stripped_once.startswith("/"):
+            res = await dispatch_slash_command(
+                stripped_once,
+                runtime=runtime,
+                emit=lambda msg: print(msg),
+            )
+            if res.should_exit or not res.followup_master_prompt:
+                _print_compact_turn_footer(runtime, use_color=use_color)
+                return 0
+            rc = await _execute_agent_turn_with_sigint(
+                runtime,
+                res.followup_master_prompt,
+                use_color=use_color,
+            )
+            _print_compact_turn_footer(runtime, use_color=use_color)
+            return rc
+        if stripped_once.startswith("!"):
+            _run_user_shell_escape(stripped_once, runtime=runtime)
+            _print_compact_turn_footer(runtime, use_color=use_color)
+            return 0
         rc = await _execute_agent_turn_with_sigint(
-            runtime, initial_prompt, use_color=use_color
+            runtime,
+            initial_prompt,
+            use_color=use_color,
         )
         _print_compact_turn_footer(runtime, use_color=use_color)
         return rc
 
-    # Install SIGTSTP (Ctrl+Z) handler so Ctrl+Z cleanly quits FermiLink instead of suspending
+    resolved_mode = (
+        tui_mode
+        or os.getenv("FERMILINK_TUI_MODE", "").strip().lower()
+        or ("fullscreen" if is_real_tty() else "inline")
+    )
+    if resolved_mode == "fullscreen" and is_real_tty():
+        try:
+            return await _run_split_pane_scientific_tui(
+                runtime, initial_prompt=initial_prompt
+            )
+        except Exception:
+            # Fall back gracefully to inline mode on minimal/dumb terminals
+            pass
+
+    # Inline / piped stream mode
+    ctrl_z_quits = os.getenv("FERMILINK_CTRL_Z_QUIT", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     ctrl_z_state = {"quit": False}
     loop = asyncio.get_running_loop()
+    has_sigtstp = os.name != "nt" and hasattr(signal, "SIGTSTP")
     installed_tstp = False
     prev_tstp = None
-    has_sigtstp = hasattr(signal, "SIGTSTP")
 
-    if has_sigtstp:
+    if has_sigtstp and ctrl_z_quits:
         sigtstp = getattr(signal, "SIGTSTP")
 
         def _on_sigtstp() -> None:
@@ -473,19 +1256,10 @@ async def run_interactive_harness_async(
                 prev_tstp = None
 
     try:
-        peer_note = (
-            f"{len(runtime.config.peers)} active ({runtime.config.collab_mode})"
-            if runtime.config.peers and runtime.config.collab_mode != "off"
-            else "off"
-        )
-        pkg_note = (
-            ",".join(runtime.active_package_ids[:3])
-            if runtime.active_package_ids
-            else "off"
-        )
+        peer_note, pkg_note = _format_peers_and_pkg_summary(runtime)
         render_welcome_banner(
             version=__version__,
-            master_label=runtime.config.master.display_label,
+            master_label=_format_master_banner_label(runtime),
             effort=runtime.config.reasoning_effort,
             peers_summary=peer_note,
             pkg_summary=pkg_note,
@@ -601,8 +1375,13 @@ HARNESS_ROOT_FLAGS = {
     "-p",
     "--prompt",
     "--peers",
+    "--pkg",
+    "--collab",
+    "--reasoning",
     "--thinking",
+    "--tui-mode",
     "--no-anim",
+    "--harness-help",
     "--setup",
     "--status",
 }
@@ -625,7 +1404,7 @@ def build_harness_arg_parser() -> argparse.ArgumentParser:
         "--model",
         type=str,
         default=None,
-        help="Master model spec (e.g. `anthropic/claude-sonnet-4-6`, `openai/gpt-5.4`, `harness::agy`).",
+        help="Master model spec (e.g. `harness::agy`, `harness::pi`, `local/chemflow-qwen4`).",
     )
     parser.add_argument(
         "--peers",
@@ -634,23 +1413,50 @@ def build_harness_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated concurrent peer model specs for multi-provider collaboration.",
     )
     parser.add_argument(
+        "--pkg",
+        type=str,
+        default=None,
+        help="Comma-separated scientific packages to ground reasoning (e.g. `pyscf,maxwelllink`), or `off`.",
+    )
+    parser.add_argument(
+        "--collab",
+        type=str,
+        choices=list(SUPPORTED_COLLAB_MODES),
+        default=None,
+        help="Multi-agent collaboration policy (`off`, `coexplore`, `consult`, `audit`, `compete`).",
+    )
+    parser.add_argument(
+        "--reasoning",
         "--thinking",
+        dest="reasoning",
         type=str,
         choices=list(SUPPORTED_REASONING_LEVELS),
         default=None,
-        help="Reasoning effort level.",
+        help="Reasoning effort level (`off`, `low`, `medium`, `high`, `xhigh`).",
+    )
+    parser.add_argument(
+        "--tui-mode",
+        dest="tui_mode",
+        choices=["fullscreen", "inline"],
+        default=None,
+        help="Terminal UI mode (`fullscreen` split-pane with clickable boxes, or `inline`).",
     )
     parser.add_argument(
         "-p",
         "--prompt",
         type=str,
         default=None,
-        help="Run a single non-interactive prompt through the scientific harness and exit.",
+        help="Run a single non-interactive prompt (or `/` slash command) through the scientific harness and exit.",
     )
     parser.add_argument(
         "--no-anim",
         action="store_true",
         help="Disable cartoon and spinner animations for this session.",
+    )
+    parser.add_argument(
+        "--harness-help",
+        action="store_true",
+        help="Print interactive scientific agent harness options and exit.",
     )
     parser.add_argument(
         "--setup",
@@ -669,6 +1475,10 @@ def run_harness_cli(argv: list[str] | None = None) -> int:
     """Entrypoint for default bare `fermilink` and harness-specific flags."""
     parser = build_harness_arg_parser()
     args = parser.parse_args(argv or [])
+
+    if args.harness_help:
+        print(parser.format_help(), end="")
+        return 0
 
     if args.setup:
         from fermilink.cli.zero_arg import _run_zero_arg_entrypoint
@@ -689,8 +1499,18 @@ def run_harness_cli(argv: list[str] | None = None) -> int:
     if args.peers is not None:
         raw_peers = [p.strip() for p in args.peers.split(",") if p.strip()]
         config.peers = [parse_model_spec(p) for p in raw_peers]
-    if args.thinking:
-        config.reasoning_effort = args.thinking
+    if args.pkg is not None:
+        pkg_clean = args.pkg.strip()
+        if pkg_clean.lower() in {"", "off", "none", "clear"}:
+            config.pinned_packages = []
+        else:
+            config.pinned_packages = [
+                p.strip() for p in pkg_clean.split(",") if p.strip()
+            ]
+    if args.collab:
+        config.collab_mode = args.collab
+    if args.reasoning:
+        config.reasoning_effort = args.reasoning
     if args.no_anim:
         config.animations = False
 
@@ -706,5 +1526,6 @@ def run_harness_cli(argv: list[str] | None = None) -> int:
             runtime,
             initial_prompt=args.prompt,
             one_shot=(args.prompt is not None),
+            tui_mode=args.tui_mode,
         )
     )

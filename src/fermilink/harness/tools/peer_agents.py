@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
+import sys
 from typing import Any
 
 from fermilink.harness.backends import BackendError, create_backend
-from fermilink.harness.config import parse_model_spec
+from fermilink.harness.config import load_harness_config, parse_model_spec
+from fermilink.harness.session import HarnessSession
 from fermilink.harness.tools.base import HarnessTool, ToolContext, ToolRegistry
 from fermilink.harness.tools.fs_shell import (
     BashTool,
@@ -40,22 +44,40 @@ _IMAGE_EXTS: dict[str, str] = {
     ".gif": "image/gif",
 }
 
+_COEXPLORE_SYSTEM_PROMPT = (
+    "You are a collaborative scientific research partner co-exploring a problem with "
+    "complementary AI peers (working WITH each other, not competing against each other). "
+    "FAST READ-ONLY RULE (~60-90s budget): Inspect at most 1-3 existing files directly if needed; "
+    "DO NOT execute Python scripts/simulations, DO NOT modify, create, or delete any files, and "
+    "DO NOT launch background jobs or sweeps. Respond immediately in <= 280 words covering:\n"
+    "1) Exact governing equations, conservation laws, symmetries, and dimensional scales;\n"
+    "2) Non-obvious numerical/algorithmic structures, invariants, or asymptotic regimes;\n"
+    "3) A concrete, falsifiable design or verification check that complements standard approaches."
+)
+
+_COEXPLORE_LENSES: tuple[str, ...] = (
+    "Complementary Lens: Theoretical Physics & Exact Invariants (governing Hamiltonians/PDEs, symmetries, conservation laws, analytical transformations).",
+    "Complementary Lens: Numerical Algorithms & Discretization Stability (structure-preserving schemes, stiffness/CFL, complexity & call-budget scaling).",
+    "Complementary Lens: Experimental/Observable Signatures & Edge Regimes (limiting cases, OOD failure modes, diagnostic control checks).",
+)
+
 _CONSULT_SYSTEM_PROMPT = (
     "You are an independent scientific peer advisor in a multi-provider research council. "
     "Analyze the problem from first principles (governing equations, physical scales, "
     "numerical stability, experimental/computational feasibility). "
-    "READ-ONLY RULE: You may read/inspect files if helpful, but DO NOT modify, create, or delete "
-    "any files and DO NOT launch background jobs. "
-    "Be direct, rigorous, and concise: highlight non-obvious physical regimes, failure modes, "
-    "and concrete testable proposals."
+    "FAST READ-ONLY RULE (~60-90s budget): Inspect at most 1-3 existing files directly if helpful, "
+    "but DO NOT execute scripts/simulations, DO NOT modify, create, or delete any files, and DO NOT "
+    "launch background jobs. Be direct, rigorous, and concise (<= 300 words): highlight non-obvious "
+    "physical regimes, failure modes, and concrete testable proposals."
 )
 
 _AUDIT_SYSTEM_PROMPT = (
-    "You are an adversarial scientific & numerical auditor from an independent AI provider. "
-    "READ-ONLY RULE: Do NOT modify, create, or delete any files. "
-    "Audit the proposed equations, simulation inputs, code, or figures for:\n"
-    "1) Dimensional/unit mismatches or wrong physical constants/signs;\n"
-    "2) Boundary condition, discretization, CFL, aliasing, or basis/mesh convergence flaws;\n"
+    "You are a rigorous scientific & numerical invariance verifier from an independent AI provider. "
+    "FAST READ-ONLY RULE (~60-90s budget): Inspect existing files directly; DO NOT modify, create, "
+    "or delete any files and DO NOT run multi-minute sweeps. "
+    "Verify the proposed equations, simulation inputs, code, or figures for:\n"
+    "1) Dimensional/unit mismatches, conservation-law violations, or wrong physical constants/signs;\n"
+    "2) Boundary condition, discretization, CFL, call-budget, or checkpoint/restart flaws;\n"
     "3) Unphysical artifacts in results/plots or missing control benchmarks.\n"
     "Start with `VERDICT: PASS | WARN | BLOCK`, then list specific falsifiable findings."
 )
@@ -65,6 +87,15 @@ _CRITIQUE_PROMPT_TEMPLATE = (
     "{peer_drafts}\n\n"
     "Critique any mathematical, physical, or numerical flaws in the peer proposals, "
     "identify where a minority insight is actually right, and state your refined recommendation "
+    "in <= 250 words."
+)
+
+_COSYNTHESIS_PROMPT_TEMPLATE = (
+    "Below are blind complementary derivations from collaborating scientific peers:\n\n"
+    "{peer_drafts}\n\n"
+    "Build constructively on the strongest mathematical derivations, numerical structures, "
+    "and physical insights across these drafts. Resolve any apparent tensions using exact "
+    "conservation laws and dimensional analysis, and formulate a unified, actionable design "
     "in <= 250 words."
 )
 
@@ -136,22 +167,45 @@ async def _run_single_peer_consult_or_audit(
     images: list[ImageAttachment],
     ctx: ToolContext,
     reasoning_effort: str,
+    peer_index: int = 0,
 ) -> PeerRunOutcome:
-    sys_prompt = _AUDIT_SYSTEM_PROMPT if mode == "audit" else _CONSULT_SYSTEM_PROMPT
+    if mode == "audit":
+        sys_prompt = _AUDIT_SYSTEM_PROMPT
+    elif mode == "coexplore":
+        lens = _COEXPLORE_LENSES[peer_index % len(_COEXPLORE_LENSES)]
+        sys_prompt = f"{_COEXPLORE_SYSTEM_PROMPT}\n\n{lens}"
+    else:
+        sys_prompt = _CONSULT_SYSTEM_PROMPT
+
+    effective_effort = reasoning_effort
+    if spec.backend == "harness":
+        if spec.provider == "agy":
+            effective_effort = "low"
+        elif effective_effort in {"high", "xhigh"}:
+            effective_effort = "medium"
+
+    peer_timeout_sec = float(
+        os.getenv("FERMILINK_PEER_CONSULT_TIMEOUT_SEC", "180") or "180"
+    )
+
     try:
         backend = create_backend(
             spec,
             cwd=ctx.cwd,
             auth_path=ctx.auth_path,
             http_client=ctx.http_client,
+            readonly=True,
         )
         msg_images = images if spec.supports_images else []
-        res = await backend.stream_turn(
-            system_prompt=sys_prompt,
-            messages=[ChatMessage(role="user", text=user_text, images=msg_images)],
-            tools=[],
-            reasoning_effort=reasoning_effort,
-            abort_event=ctx.abort_event,
+        res = await asyncio.wait_for(
+            backend.stream_turn(
+                system_prompt=sys_prompt,
+                messages=[ChatMessage(role="user", text=user_text, images=msg_images)],
+                tools=[],
+                reasoning_effort=effective_effort,
+                abort_event=ctx.abort_event,
+            ),
+            timeout=peer_timeout_sec,
         )
         if ctx.session is not None:
             ctx.session.record_peer_usage(
@@ -226,6 +280,7 @@ async def _run_single_peer_delegate(
             cwd=effective_cwd,
             auth_path=ctx.auth_path,
             http_client=ctx.http_client,
+            readonly=(workspace_mode != "isolated"),
         )
         # External CLI harnesses run their own tool loop in a single invocation
         max_loops = 1 if spec.backend == "harness" else MAX_DELEGATE_TURNS
@@ -314,7 +369,7 @@ async def run_peer_council(
 
     sem = asyncio.Semaphore(MAX_CONCURRENT_PEERS)
 
-    async def _guarded(spec: ModelSpec) -> PeerRunOutcome:
+    async def _guarded(idx: int, spec: ModelSpec) -> PeerRunOutcome:
         async with sem:
             ctx.emit_status(f"peer_agents [{mode}] -> {spec.spec_id}")
             if mode == "delegate":
@@ -333,34 +388,48 @@ async def run_peer_council(
                 images=images,
                 ctx=ctx,
                 reasoning_effort=reasoning_effort,
+                peer_index=idx,
             )
 
-    outcomes = list(await asyncio.gather(*(_guarded(p) for p in peers)))
+    outcomes = list(
+        await asyncio.gather(*(_guarded(i, p) for i, p in enumerate(peers)))
+    )
 
-    # Optional adversarial cross-critique round (after blind independent first pass)
+    # Optional second round: collaborative co-synthesis (`coexplore`) or cross-critique (`consult`)
     valid_first_pass = [o for o in outcomes if not o.error and o.text]
-    if debate_round and mode == "consult" and len(valid_first_pass) >= 2:
+    if debate_round and mode in {"consult", "coexplore"} and len(valid_first_pass) >= 2:
         draft_blocks = [
-            f"### Peer {chr(65 + idx)} ({o.spec.provider})\n{o.text[:2500]}"
+            f"### Peer {chr(65 + idx)}\n{o.text[:2500]}"
             for idx, o in enumerate(valid_first_pass)
         ]
+        round2_template = (
+            _COSYNTHESIS_PROMPT_TEMPLATE
+            if mode == "coexplore"
+            else _CRITIQUE_PROMPT_TEMPLATE
+        )
+        round2_heading = (
+            "**Collaborative Co-Synthesis:**"
+            if mode == "coexplore"
+            else "**Cross-Critique & Synthesis:**"
+        )
         critique_input = (
             f"Original question:\n{prompt.strip()}\n\n"
-            + _CRITIQUE_PROMPT_TEMPLATE.format(peer_drafts="\n\n".join(draft_blocks))
+            + round2_template.format(peer_drafts="\n\n".join(draft_blocks))
         )
 
-        async def _critique_one(prev: PeerRunOutcome) -> PeerRunOutcome:
+        async def _critique_one(idx: int, prev: PeerRunOutcome) -> PeerRunOutcome:
             if prev.error:
                 return prev
             async with sem:
-                ctx.emit_status(f"peer_agents [debate] -> {prev.spec.spec_id}")
+                ctx.emit_status(f"peer_agents [round2:{mode}] -> {prev.spec.spec_id}")
                 round2 = await _run_single_peer_consult_or_audit(
                     prev.spec,
-                    mode="consult",
+                    mode=mode,
                     user_text=critique_input,
                     images=[],
                     ctx=ctx,
                     reasoning_effort=reasoning_effort,
+                    peer_index=idx,
                 )
                 if round2.error:
                     return prev
@@ -371,13 +440,15 @@ async def run_peer_council(
                     spec=prev.spec,
                     text=(
                         f"**Initial Independent Analysis:**\n{prev.text}\n\n"
-                        f"**Cross-Critique & Synthesis:**\n{round2.text}"
+                        f"{round2_heading}\n{round2.text}"
                     ),
                     usage=combined_usage,
                     turns=2,
                 )
 
-        outcomes = list(await asyncio.gather(*(_critique_one(o) for o in outcomes)))
+        outcomes = list(
+            await asyncio.gather(*(_critique_one(i, o) for i, o in enumerate(outcomes)))
+        )
 
     return outcomes
 
@@ -420,15 +491,16 @@ class PeerAgentsTool(HarnessTool):
     @property
     def summary(self) -> str:
         return (
-            "Concurrently consult, audit, or delegate isolated subagent tasks "
-            "across multiple LLM providers/harnesses"
+            "Concurrently co-explore, consult, audit, or delegate isolated subagent tasks "
+            "across complementary LLM providers/harnesses"
         )
 
     @property
     def description(self) -> str:
         return (
             "Query multiple independent LLM providers or local CLI harnesses concurrently. "
-            "Modes: `consult` (blind parallel scientific peer panel), `audit` (adversarial "
+            "Modes: `coexplore` (complementary scientific co-derivation & hypothesis synthesis), "
+            "`consult` (blind parallel scientific peer panel), `audit` (invariance & spec "
             "verification of equations/inputs/plots), or `delegate` (isolated context subagents)."
         )
 
@@ -439,8 +511,8 @@ class PeerAgentsTool(HarnessTool):
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["consult", "audit", "delegate"],
-                    "description": "Collaboration topology (`consult`, `audit`, or `delegate`).",
+                    "enum": ["coexplore", "consult", "audit", "delegate"],
+                    "description": "Collaboration topology (`coexplore`, `consult`, `audit`, or `delegate`).",
                 },
                 "prompt": {
                     "type": "string",
@@ -493,7 +565,7 @@ class PeerAgentsTool(HarnessTool):
             )
 
         mode = str(arguments.get("mode") or "consult").strip().lower()
-        if mode not in {"consult", "audit", "delegate"}:
+        if mode not in {"coexplore", "consult", "audit", "delegate"}:
             mode = "consult"
 
         raw_models = arguments.get("models")
@@ -550,3 +622,111 @@ class PeerAgentsTool(HarnessTool):
                 "errors": [o.error for o in outcomes if o.error],
             },
         )
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint (`fermilink-peer`) so external CLI harnesses can invoke `peer_agents`."""
+    parser = argparse.ArgumentParser(
+        prog="fermilink-peer",
+        description="Query concurrent scientific peer agents (coexplore, consult, audit, delegate).",
+    )
+    parser.add_argument(
+        "--mode",
+        type=str,
+        choices=["coexplore", "consult", "audit", "delegate"],
+        default="coexplore",
+        help="Collaboration topology (default: coexplore).",
+    )
+    parser.add_argument(
+        "--model",
+        dest="models",
+        type=str,
+        action="append",
+        default=[],
+        help="Explicit peer model spec (repeatable; defaults to configured session peers).",
+    )
+    parser.add_argument(
+        "--file",
+        dest="files",
+        type=str,
+        action="append",
+        default=[],
+        help="Optional context file or plot image path to attach (repeatable).",
+    )
+    parser.add_argument(
+        "--workspace",
+        type=str,
+        choices=["readonly", "isolated"],
+        default="readonly",
+        help="Workspace mode for `delegate` (default: readonly).",
+    )
+    parser.add_argument(
+        "--debate",
+        action="store_true",
+        help="Enable second-round collaborative co-synthesis (`coexplore`) or cross-critique (`consult`).",
+    )
+    parser.add_argument(
+        "--prompt",
+        dest="prompt_flag",
+        type=str,
+        default="",
+        help="Scientific question, co-derivation prompt, or audit target.",
+    )
+    parser.add_argument(
+        "prompt_pos",
+        nargs="*",
+        help="Scientific question, co-derivation prompt, or audit target.",
+    )
+    args = parser.parse_args(argv)
+    prompt_text = (args.prompt_flag or " ".join(args.prompt_pos)).strip()
+    if not prompt_text:
+        parser.error("A scientific prompt is required.")
+
+    cwd = Path.cwd().resolve()
+    raw_auth = (os.getenv("FERMILINK_AUTH_FILE") or "").strip()
+    auth_path = Path(raw_auth).expanduser() if raw_auth else None
+
+    raw_rt_cfg = (os.getenv("FERMILINK_HARNESS_RUNTIME_CONFIG") or "").strip()
+    cfg_path = (
+        Path(raw_rt_cfg).expanduser()
+        if raw_rt_cfg and Path(raw_rt_cfg).expanduser().is_file()
+        else None
+    )
+    config = load_harness_config(config_path=cfg_path, auth_path=auth_path)
+
+    session: HarnessSession | None = None
+    raw_sess = (os.getenv("FERMILINK_SESSION_FILE") or "").strip()
+    if raw_sess:
+        sess_path = Path(raw_sess).expanduser()
+        if sess_path.is_file():
+            try:
+                session = HarnessSession.load_file(sess_path, fallback_cwd=cwd)
+            except Exception:
+                session = None
+
+    ctx = ToolContext(
+        cwd=cwd,
+        session=session,
+        config=config,
+        auth_path=auth_path,
+    )
+    tool = PeerAgentsTool()
+    res = asyncio.run(
+        tool.execute(
+            {
+                "mode": args.mode,
+                "prompt": prompt_text,
+                "files": args.files,
+                "models": args.models,
+                "workspace": args.workspace,
+                "debate_round": args.debate,
+            },
+            ctx,
+        )
+    )
+    print(res.content)
+    return 1 if res.is_error else 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(_cli_main(sys.argv[1:]))

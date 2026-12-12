@@ -590,7 +590,7 @@ _CARTOON_LOOPS: dict[str, tuple[str, ...]] = {
 }
 
 
-def render_welcome_banner(
+def format_welcome_banner_text(
     *,
     version: str,
     master_label: str,
@@ -598,13 +598,14 @@ def render_welcome_banner(
     peers_summary: str,
     pkg_summary: str = "off",
     warning: str | None = None,
-    animate: bool = True,
+    show_tuning_guide: bool = True,
     use_color: bool = True,
-) -> None:
-    """Render FermiLink's quantum-lab mascot alongside session info (with smooth TTY intro)."""
+) -> str:
+    """Build FermiLink's welcome banner + 3-switch Quick Research Tuning card as ANSI text."""
     cyan = "\033[1;36m" if use_color else ""
     mag = "\033[35m" if use_color else ""
     green = "\033[32m" if use_color else ""
+    yellow = "\033[33m" if use_color else ""
     dim = "\033[2m" if use_color else ""
     warn_c = "\033[33m" if use_color else ""
     rst = "\033[0m" if use_color else ""
@@ -613,8 +614,54 @@ def render_welcome_banner(
         f"{cyan}FermiLink{rst} v{version} — Minimal Scientific Agent Harness",
         f"{dim}master :{rst} {green}{master_label}{rst} {dim}[{effort}]{rst}",
         f"{dim}peers  :{rst} {peers_summary}   {dim}pkg:{rst} {pkg_summary}",
-        f"{dim}switch :{rst} /model (Ctrl+L) • /peers • /council • /pkg • /thinking (Shift+Tab)",
-        f"{dim}input  :{rst} @file/plot.png • !shell • /help • /quit (Ctrl+Z)",
+        f"{dim}switch :{rst} /model (Ctrl+L) • /peers • /coexplore • /pkg • /reasoning (Shift+Tab)",
+        f"{dim}input  :{rst} @file/plot.png • !shell • /local • /help • /quit (Ctrl+D)",
+    )
+    mascot = _WELCOME_MASCOT_FRAMES[-1]
+    lines = [f"{mag}{mascot[i]}{rst}{info_lines[i]}" for i in range(5)]
+
+    if show_tuning_guide:
+        pkg_hint = f" {yellow}(currently off){rst}" if pkg_summary == "off" else ""
+        peer_hint = f" {yellow}(run /peers first){rst}" if peers_summary == "off" else ""
+        lines.extend(
+            (
+                f"  {dim}┌─{rst} {cyan}Quick Research Tuning{rst} {dim}(3 switches for peak scientific accuracy) ──────────────────┐{rst}",
+                f"  {dim}│{rst} 1. Ground packages : {green}/pkg pyscf maxwelllink{rst}  {dim}(probes Conda/venv source + docs){rst}{pkg_hint}",
+                f"  {dim}│{rst} 2. Co-derive/audit : {green}/coexplore <goal>{rst} • {green}/council --audit <check>{rst} {dim}(2 model families){rst}{peer_hint}",
+                f"  {dim}│{rst} 3. Model & effort  : {green}/reasoning high{rst} {dim}(derivations){rst} • {green}/local{rst} {dim}(auto local LLM){rst} • {green}/model{rst}",
+                f"  {dim}└────────────────────────────────────────────────────────────────────────────────────┘{rst}",
+            )
+        )
+    if warning:
+        lines.append(f"  {warn_c}⚠ {warning}{rst}")
+    return "\n".join(lines)
+
+
+def render_welcome_banner(
+    *,
+    version: str,
+    master_label: str,
+    effort: str,
+    peers_summary: str,
+    pkg_summary: str = "off",
+    warning: str | None = None,
+    show_tuning_guide: bool = True,
+    animate: bool = True,
+    use_color: bool = True,
+) -> None:
+    """Render FermiLink's quantum-lab mascot, session info, and explicit research tuning guide."""
+    cyan = "\033[1;36m" if use_color else ""
+    mag = "\033[35m" if use_color else ""
+    green = "\033[32m" if use_color else ""
+    dim = "\033[2m" if use_color else ""
+    rst = "\033[0m" if use_color else ""
+
+    info_lines = (
+        f"{cyan}FermiLink{rst} v{version} — Minimal Scientific Agent Harness",
+        f"{dim}master :{rst} {green}{master_label}{rst} {dim}[{effort}]{rst}",
+        f"{dim}peers  :{rst} {peers_summary}   {dim}pkg:{rst} {pkg_summary}",
+        f"{dim}switch :{rst} /model (Ctrl+L) • /peers • /coexplore • /pkg • /reasoning (Shift+Tab)",
+        f"{dim}input  :{rst} @file/plot.png • !shell • /local • /help • /quit (Ctrl+D)",
     )
 
     should_anim = animate and use_color and is_real_tty()
@@ -631,8 +678,18 @@ def render_welcome_banner(
         if should_anim and f_idx < len(frames) - 1:
             time.sleep(0.065)
 
-    if warning:
-        out.write(f"  {warn_c}⚠ {warning}{rst}\n")
+    full_lines = format_welcome_banner_text(
+        version=version,
+        master_label=master_label,
+        effort=effort,
+        peers_summary=peers_summary,
+        pkg_summary=pkg_summary,
+        warning=warning,
+        show_tuning_guide=show_tuning_guide,
+        use_color=use_color,
+    ).splitlines()
+    for extra_line in full_lines[5:]:
+        out.write(f"{extra_line}\n")
     out.write("\n")
     out.flush()
 

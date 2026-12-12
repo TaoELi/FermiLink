@@ -46,6 +46,9 @@ def test_top_level_module_entrypoint_runs_cli_help() -> None:
     assert completed.returncode == 0
     assert "usage: fermilink" in completed.stdout
     assert "Unified FermiLink CLI" in completed.stdout
+    assert "--harness-help" in completed.stdout
+    assert "--pkg" in completed.stdout
+    assert "--collab" in completed.stdout
 
 
 def test_cli_install_local_auto_sync(monkeypatch, tmp_path: Path) -> None:

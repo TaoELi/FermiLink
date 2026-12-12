@@ -7,9 +7,12 @@ from functools import lru_cache
 import importlib.metadata
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 from typing import Any
 from urllib.parse import quote_plus, urlparse
 from xml.sax.saxutils import escape as xml_escape
@@ -419,33 +422,128 @@ def load_unified_package_catalog(
     return merged
 
 
-def probe_local_package_runtime(package_id: str) -> str:
-    """Fast (<10ms) check of whether `package_id` is installed in Python or on PATH locally."""
-    notes: list[str] = []
+_EXTERNAL_PY_PROBE_SNIPPET = (
+    "import importlib.metadata as m, importlib.util as u, json, pathlib, sys\n"
+    "mod, pkg = sys.argv[1], sys.argv[2]\n"
+    "try:\n"
+    "    sp = u.find_spec(mod)\n"
+    "except Exception:\n"
+    "    sp = None\n"
+    "loc = ''\n"
+    "if sp is not None:\n"
+    "    if sp.origin:\n"
+    "        loc = str(pathlib.Path(sp.origin).parent) if sp.origin.endswith('__init__.py') else sp.origin\n"
+    "    elif sp.submodule_search_locations:\n"
+    "        locs = list(sp.submodule_search_locations)\n"
+    "        loc = str(locs[0]) if locs else ''\n"
+    "ver = ''\n"
+    "if loc:\n"
+    "    for cand in (pkg, mod):\n"
+    "        try:\n"
+    "            ver = m.version(cand); break\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "print(json.dumps({'loc': loc, 'ver': ver}))\n"
+)
 
-    # 1. Check Python module presence & version + path on disk
-    mod_name = _PACKAGE_PYTHON_IMPORT_HINTS.get(
-        package_id, package_id.replace("-", "_")
-    )
+
+def _resolve_active_python_executable() -> str:
+    """Resolve the user's active Conda/venv/PATH `python` rather than FermiLink's UI env."""
+    bin_dir = "Scripts" if os.name == "nt" else "bin"
+    exe_name = "python.exe" if os.name == "nt" else "python"
+    for env_var in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+        prefix = (os.getenv(env_var) or "").strip()
+        if prefix:
+            cand = Path(prefix) / bin_dir / exe_name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    for name in ("python", "python3"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return sys.executable
+
+
+def _probe_inprocess_python_module(mod_name: str, package_id: str) -> str | None:
     try:
         spec = importlib.util.find_spec(mod_name)
     except (ImportError, ValueError, AttributeError):
         spec = None
-    if spec is not None and spec.origin:
-        ver = ""
-        for dist_candidate in (package_id, mod_name):
-            try:
-                ver = importlib.metadata.version(dist_candidate)
-                break
-            except importlib.metadata.PackageNotFoundError:
-                continue
-        ver_tag = f" v{ver}" if ver else ""
+    if spec is None:
+        return None
+    mod_loc = ""
+    if spec.origin:
         mod_loc = (
             str(Path(spec.origin).parent)
             if spec.origin.endswith("__init__.py")
             else spec.origin
         )
-        notes.append(f"Python `{mod_name}`{ver_tag} installed at {mod_loc}")
+    elif spec.submodule_search_locations:
+        locs = list(spec.submodule_search_locations)
+        if locs:
+            mod_loc = str(locs[0])
+    if not mod_loc:
+        return None
+    ver = ""
+    for dist_candidate in (package_id, mod_name):
+        try:
+            ver = importlib.metadata.version(dist_candidate)
+            break
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    ver_tag = f" v{ver}" if ver else ""
+    return f"Python `{mod_name}`{ver_tag} installed at {mod_loc}"
+
+
+@lru_cache(maxsize=256)
+def _probe_external_python_module(
+    py_exe: str, mod_name: str, package_id: str
+) -> str | None:
+    try:
+        res = subprocess.run(
+            [py_exe, "-c", _EXTERNAL_PY_PROBE_SNIPPET, mod_name, package_id],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or not data.get("loc"):
+        return None
+    ver = str(data.get("ver") or "").strip()
+    ver_tag = f" v{ver}" if ver else ""
+    return f"Python `{mod_name}`{ver_tag} installed at {data['loc']} (python: {py_exe})"
+
+
+def probe_local_package_runtime(package_id: str) -> str:
+    """Fast check of whether `package_id` is installed in active workspace Python or on PATH."""
+    notes: list[str] = []
+
+    # 1. Check active shell/Conda/venv Python first, falling back to FermiLink's interpreter
+    mod_name = _PACKAGE_PYTHON_IMPORT_HINTS.get(
+        package_id, package_id.replace("-", "_")
+    )
+    active_py = _resolve_active_python_executable()
+    same_interp = True
+    try:
+        same_interp = Path(active_py).resolve() == Path(sys.executable).resolve()
+    except OSError:
+        same_interp = active_py == sys.executable
+
+    py_note: str | None = None
+    if not same_interp:
+        py_note = _probe_external_python_module(active_py, mod_name, package_id)
+    if py_note is None:
+        py_note = _probe_inprocess_python_module(mod_name, package_id)
+    if py_note:
+        notes.append(py_note)
 
     # 2. Check solver CLI executable on PATH
     bin_candidates = _PACKAGE_BINARY_HINTS.get(package_id, (package_id,))

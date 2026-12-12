@@ -259,6 +259,7 @@ def build_minimal_system_prompt(
     hpc_profile: tuple[Path | None, dict[str, Any] | None] = (None, None),
     peers: list[ModelSpec] | None = None,
     collab_mode: str = "off",
+    is_cli_harness: bool = False,
 ) -> str:
     """Build FermiLink's minimal (~350-500 token), cache-stable scientific system prompt."""
     sections: list[str] = [
@@ -268,25 +269,56 @@ def build_minimal_system_prompt(
         )
     ]
 
-    if tool_summaries:
-        tools_text = "\n".join(f"- {name}: {desc}" for name, desc in tool_summaries)
-        sections.append(f"<tools>\n{tools_text}\n</tools>")
-
-    rules = [
-        "Use `read`/`edit`/`write` for files and `bash` for shell commands (`ls`, `rg`, compilation, job launch, post-processing).",
-        "Launch long local jobs (>30s) detached (`nohup`/`setsid` with stdout/stderr redirected to log files and echo `$!`) or submit SLURM jobs via `sbatch`.",
-        "NEVER busy-poll running jobs with `sleep` in `bash`; call `job_wait` so Python monitors PIDs/SLURM jobs and log errors at zero token cost.",
-        "Inspect generated plots/figures (`.png`/`.jpg`) with `read` to verify physical trends, units, and absence of numerical artifacts.",
-        "Keep scientific scripts clear, linear, and reproducible; state physical units, parameter provenance, and convergence checks explicitly.",
-        "Be concise and show clear file paths.",
-    ]
     active_peers = [p for p in (peers or [])]
-    if active_peers and collab_mode != "off":
-        rules.append(
-            "When facing non-trivial scientific hypotheses, subtle derivations, solver divergences, "
-            "or pre-flight audits before expensive runs, use `peer_agents` to consult or audit across independent model providers; "
-            "evaluate peer disagreements by physical falsifiability and conservation laws, never simple majority vote."
+
+    if is_cli_harness:
+        cli_helpers = [
+            "- `fermilink-job-wait --pid <PID> [--slurm <JOBID>] [--interval 60] [--log run.log]`: zero-token Python PID/SLURM waiter (syncs `/jobs`).",
+            "- `fermilink-peer [--mode coexplore|consult|audit|delegate] [--file <path>] \"<question>\"`: concurrent peer consultation.",
+        ]
+        sections.append(
+            "<fermilink_cli_helpers>\n"
+            + "\n".join(cli_helpers)
+            + "\n</fermilink_cli_helpers>"
         )
+        rules = [
+            "Wait on long detached PIDs or SLURM jobs with `fermilink-job-wait` (never `sleep`-poll); state units and verify conservation/convergence.",
+        ]
+        if active_peers and collab_mode != "off":
+            default_flag = (
+                collab_mode
+                if collab_mode in {"coexplore", "consult", "audit"}
+                else "coexplore"
+            )
+            rules.append(
+                f"For subtle derivations, solver divergences, or pre-run audits, use `fermilink-peer --mode {default_flag} \"...\"`."
+            )
+    else:
+        if tool_summaries:
+            tools_text = "\n".join(f"- {name}: {desc}" for name, desc in tool_summaries)
+            sections.append(f"<tools>\n{tools_text}\n</tools>")
+
+        rules = [
+            "Use `read`/`edit`/`write` for files and `bash` for shell commands (`ls`, `rg`, compilation, job launch, post-processing).",
+            "Launch long local jobs (>30s) detached (`nohup`/`setsid` with stdout/stderr redirected to log files and echo `$!`) or submit SLURM jobs via `sbatch`.",
+            "NEVER busy-poll running jobs with `sleep` in `bash`; call `job_wait` so Python monitors PIDs/SLURM jobs and log errors at zero token cost.",
+            "Inspect generated plots/figures (`.png`/`.jpg`) with `read` to verify physical trends, units, and absence of numerical artifacts.",
+            "Keep scientific scripts clear, linear, and reproducible; state physical units, parameter provenance, and convergence checks explicitly.",
+            "Be concise and show clear file paths.",
+        ]
+        if active_peers and collab_mode != "off":
+            default_mode = (
+                collab_mode
+                if collab_mode in {"coexplore", "consult", "audit"}
+                else "coexplore"
+            )
+            rules.append(
+                f"When facing non-trivial scientific hypotheses, subtle derivations, solver divergences, "
+                f"or pre-flight verification before expensive runs, call `peer_agents` (e.g. `mode='{default_mode}'`) "
+                "to collaborate across independent model providers; evaluate peer insights by physical conservation laws "
+                "and falsifiability, never simple majority vote."
+            )
+
     sections.append("<rules>\n" + "\n".join(f"- {r}" for r in rules) + "\n</rules>")
 
     # Active `/pkg` reasoning block (official GitHub/GitLab repo, official docs, local runtime & skills)
@@ -330,7 +362,7 @@ def build_minimal_system_prompt(
 
     context_parts: list[str] = []
     agents_md = cwd / "AGENTS.md"
-    if agents_md.is_file():
+    if not is_cli_harness and agents_md.is_file():
         try:
             raw_agents = agents_md.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:

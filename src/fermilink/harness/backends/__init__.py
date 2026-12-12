@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -21,10 +22,22 @@ def create_backend(
     cwd: Path,
     auth_path: Path | None = None,
     http_client: httpx.AsyncClient | None = None,
+    readonly: bool = False,
+    session_path: Path | None = None,
+    session: Any = None,
+    runtime_config: Any = None,
 ) -> AgentBackend:
     """Instantiate the appropriate streaming backend for `spec`."""
     if spec.backend == "harness":
-        return CliHarnessBackend(spec, cwd=cwd)
+        return CliHarnessBackend(
+            spec,
+            cwd=cwd,
+            readonly=readonly,
+            session_path=session_path,
+            session=session,
+            auth_path=auth_path,
+            runtime_config=runtime_config,
+        )
 
     api_key, base_url = resolve_api_credentials(spec, auth_path=auth_path)
     provider = spec.provider.strip().lower()

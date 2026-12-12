@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
 import json
+import re
 from typing import Any
 
 import httpx
@@ -28,11 +30,25 @@ from fermilink.harness.types import (
 )
 
 
+_INLINE_THINK_RE = re.compile(
+    r"^\s*<think>(.*?)</think>\s*",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _split_inline_think_tags(raw_text: str) -> tuple[str, str]:
+    """Extract leading `<think>...</think>` when a local server streams raw think tags in `content`."""
+    match = _INLINE_THINK_RE.match(raw_text)
+    if not match:
+        return "", raw_text
+    return match.group(1).strip(), raw_text[match.end() :]
+
+
 def _supports_openai_reasoning_effort(provider: str, model_id: str) -> bool:
     if provider != "openai":
         return False
     lower = model_id.lower()
-    return lower.startswith(("gpt-5", "o1", "o3", "o4", "codex"))
+    return lower.startswith(("gpt-5", "gpt-6", "gpt-7", "o1", "o3", "o4", "codex"))
 
 
 def _uses_openai_responses_api(provider: str, model_id: str) -> bool:
@@ -77,6 +93,15 @@ def _convert_messages_for_chat_completions(
             }
             if provider == "deepseek" and "reasoner" in (msg.model_id or ""):
                 entry["reasoning_content"] = msg.thinking or ""
+            elif msg.thinking and provider in {
+                "local",
+                "deepseek",
+                "openrouter",
+                "together",
+                "groq",
+                "openai-compat",
+            }:
+                entry["reasoning_content"] = msg.thinking
             if msg.tool_calls:
                 entry["tool_calls"] = [
                     {
@@ -275,7 +300,15 @@ class OpenAICompatApiBackend(AgentBackend):
                 supports_images=self.spec.supports_images,
             ),
         }
-        if self.spec.provider in {"openai", "deepseek", "openrouter", "together"}:
+        if self.spec.provider in {
+            "openai",
+            "deepseek",
+            "openrouter",
+            "together",
+            "groq",
+            "local",
+            "openai-compat",
+        }:
             payload["stream_options"] = {"include_usage": True}
 
         if tools:
@@ -300,6 +333,15 @@ class OpenAICompatApiBackend(AgentBackend):
             self.spec.provider, self.spec.model_id
         ):
             payload["reasoning_effort"] = "high"
+        elif self.spec.provider in {"local", "openai-compat"} and self.spec.supports_thinking:
+            if effort == "off":
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            elif effort in {"low", "medium", "high", "xhigh"}:
+                payload["chat_template_kwargs"] = {
+                    "enable_thinking": True,
+                    "preserve_thinking": True,
+                    "reasoning_effort": effort,
+                }
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -324,9 +366,34 @@ class OpenAICompatApiBackend(AgentBackend):
             timeout=httpx.Timeout(300.0, connect=30.0)
         )
         try:
-            async with client.stream(
-                "POST", endpoint, headers=headers, json=payload
-            ) as response:
+            async with AsyncExitStack() as stack:
+                response = await stack.enter_async_context(
+                    client.stream("POST", endpoint, headers=headers, json=payload)
+                )
+                if (
+                    response.status_code == 400
+                    and self.spec.provider in {"local", "openai-compat"}
+                    and (
+                        "chat_template_kwargs" in payload
+                        or "stream_options" in payload
+                    )
+                ):
+                    await response.aclose()
+                    retry_payload = dict(payload)
+                    retry_payload.pop("chat_template_kwargs", None)
+                    response = await stack.enter_async_context(
+                        client.stream(
+                            "POST", endpoint, headers=headers, json=retry_payload
+                        )
+                    )
+                    if response.status_code == 400 and "stream_options" in retry_payload:
+                        await response.aclose()
+                        retry_payload.pop("stream_options", None)
+                        response = await stack.enter_async_context(
+                            client.stream(
+                                "POST", endpoint, headers=headers, json=retry_payload
+                            )
+                        )
                 await raise_for_http_error(response, self.spec.provider)
                 async for _event_name, data_str in iter_sse_payloads(
                     response, abort_event=abort_event
@@ -448,10 +515,18 @@ class OpenAICompatApiBackend(AgentBackend):
         )
         emit_event(on_event, StreamEvent(kind="usage", usage=usage))
 
+        final_text = "".join(text_parts)
+        final_thinking = "".join(thinking_parts)
+        if not final_thinking and final_text:
+            inline_think, stripped_text = _split_inline_think_tags(final_text)
+            if inline_think:
+                final_thinking = inline_think
+                final_text = stripped_text
+
         msg = ChatMessage(
             role="assistant",
-            text="".join(text_parts),
-            thinking="".join(thinking_parts),
+            text=final_text,
+            thinking=final_thinking,
             tool_calls=tool_calls,
             provider=self.spec.provider,
             model_id=self.spec.model_id,

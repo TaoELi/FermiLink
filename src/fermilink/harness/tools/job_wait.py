@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any
 
-from fermilink.harness.session import TrackedJob
+from fermilink.harness.session import HarnessSession, TrackedJob
 from fermilink.harness.tools.base import HarnessTool, ToolContext
 from fermilink.harness.types import ToolResultBlock
 
@@ -108,6 +108,26 @@ class _SlurmMonitor:
     unknown_polls: int
 
 
+def _is_zombie_process(pid: int) -> bool:
+    """Detect exited zombie (`Z`/`X`) processes whose parent has not called `waitpid` yet."""
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            raw = proc_stat.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen >= 0:
+                after = raw[rparen + 1 :].strip().split()
+                if after and after[0][:1].upper() in {"Z", "X"}:
+                    return True
+        except OSError:
+            pass
+    if os.name != "nt":
+        stat_str = _read_ps_field(pid, "stat")
+        if stat_str and stat_str[:1].upper() in {"Z", "X"}:
+            return True
+    return False
+
+
 def pid_is_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -123,10 +143,10 @@ def pid_is_alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return not _is_zombie_process(pid)
     except OSError:
         return False
-    return True
+    return not _is_zombie_process(pid)
 
 
 def _read_ps_field(pid: int, field: str) -> str:
@@ -256,7 +276,11 @@ def _refresh_pid_monitors(
 
 
 def slurm_wait_tools_available() -> bool:
-    return shutil.which("sacct") is not None or shutil.which("squeue") is not None
+    return (
+        shutil.which("sacct") is not None
+        or shutil.which("squeue") is not None
+        or shutil.which("scontrol") is not None
+    )
 
 
 def _normalize_slurm_state_token(raw: str) -> str | None:
@@ -328,6 +352,29 @@ def query_slurm_job_state(job_id: str) -> str:
                 st
                 for line in res.stdout.splitlines()
                 for st in [_normalize_slurm_state_token(line)]
+                if st is not None
+            ]
+            st = _classify_slurm_states(states)
+            if st is not None:
+                return st
+
+    scontrol_bin = shutil.which("scontrol")
+    if scontrol_bin:
+        try:
+            res = subprocess.run(
+                [scontrol_bin, "show", "job", "-o", req_id],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=SLURM_QUERY_TIMEOUT_SECONDS,
+            )
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            res = None
+        if res is not None and res.returncode == 0 and res.stdout:
+            states = [
+                st
+                for match in re.finditer(r"\bJobState=([A-Za-z0-9_+]+)", res.stdout)
+                for st in [_normalize_slurm_state_token(match.group(1))]
                 if st is not None
             ]
             st = _classify_slurm_states(states)
@@ -799,7 +846,18 @@ def _cli_main(argv: list[str] | None = None) -> int:
             w["error_regex"] = args.error_regex
         watchers.append(w)
 
-    ctx = ToolContext(cwd=Path.cwd())
+    cwd = Path.cwd().resolve()
+    session: HarnessSession | None = None
+    raw_sess = (os.getenv("FERMILINK_SESSION_FILE") or "").strip()
+    if raw_sess:
+        sess_path = Path(raw_sess).expanduser()
+        if sess_path.is_file():
+            try:
+                session = HarnessSession.load_file(sess_path, fallback_cwd=cwd)
+            except Exception:
+                session = None
+
+    ctx = ToolContext(cwd=cwd, session=session)
     res = asyncio.run(
         tool.execute(
             {

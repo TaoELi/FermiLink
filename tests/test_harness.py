@@ -1797,3 +1797,1024 @@ def test_pty_interactive_multi_select_enter_and_space_toggle() -> None:
         assert "R2=harness::claude,harness::agy" in rendered
     finally:
         os.close(master_fd)
+
+
+def test_p0_1_auto_compact_preserves_new_prompt_and_cli_context_tokens(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify pre-turn auto_compact never swallows `user_msg` and CLI cumulative tokens don't false-trigger it."""
+    monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+
+    seen_requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append(body)
+        sys_txt = json.dumps(body.get("system") or "")
+        if "compactor" in sys_txt:
+            reply = "### 1. Scientific Objective\n- Preserved cavity omega_c=2.0 eV."
+        else:
+            reply = "Final answer using preserved state and fresh request."
+        return _sse_response(
+            [
+                (
+                    "message_start",
+                    json.dumps(
+                        {
+                            "type": "message_start",
+                            "message": {"usage": {"input_tokens": 500}},
+                        }
+                    ),
+                ),
+                (
+                    "content_block_delta",
+                    json.dumps(
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "text_delta", "text": reply},
+                        }
+                    ),
+                ),
+                (
+                    "message_delta",
+                    json.dumps(
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "end_turn"},
+                            "usage": {"output_tokens": 25},
+                        }
+                    ),
+                ),
+            ]
+        )
+
+    async def _run() -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            rt = HarnessRuntime(
+                cwd=ws,
+                config_path=tmp_path / "harness.json",
+                auth_path=tmp_path / "auth.json",
+                sessions_root=tmp_path / "sessions",
+                http_client=client,
+            )
+            rt.config.master = parse_model_spec("anthropic/claude-sonnet-4-6")
+            rt.session.append_message(ChatMessage(role="user", text="Old turn 1"))
+            rt.session.append_message(
+                ChatMessage(
+                    role="assistant",
+                    text="Old reply 1",
+                    usage=TokenUsage(input_tokens=185_000, output_tokens=200),
+                )
+            )
+            assert rt.session.latest_prompt_tokens == 185_000
+
+            ans = await rt.run_user_turn("Compute fresh dispersion at k=0.4")
+            assert ans is not None and "Final answer" in ans.text
+            assert len(seen_requests) == 2  # 1 compaction + 1 main turn
+            main_msgs = seen_requests[1]["messages"]
+            assert main_msgs[-1]["role"] == "user"
+            assert "Compute fresh dispersion at k=0.4" in json.dumps(
+                main_msgs[-1]["content"]
+            )
+
+        # Now verify CLI harness cumulative sub-step tokens (`260k`) don't inflate `latest_prompt_tokens`
+        fake_agy = tmp_path / "fake-agy-bigtok"
+        fake_agy.write_text(
+            f"#!{sys.executable}\n"
+            "import json\n"
+            "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'Done', "
+            "'usage': {'input_tokens': 45000, 'cache_read_tokens': 215000, 'output_tokens': 500}}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_agy, 0o755)
+        monkeypatch.setenv("FERMILINK_AGY_BIN", str(fake_agy))
+
+        rt_cli = HarnessRuntime(
+            cwd=ws,
+            config_path=tmp_path / "harness_cli.json",
+            auth_path=tmp_path / "auth.json",
+            sessions_root=tmp_path / "sessions_cli",
+        )
+        rt_cli.config.master = parse_model_spec("harness::agy")
+        await rt_cli.run_user_turn("Short CLI turn")
+        m_tot, _p_tot, _by_m = rt_cli.session.compute_usage_totals()
+        assert m_tot.prompt_total_tokens == 260_000
+        assert rt_cli.session.latest_prompt_tokens < 10_000
+
+    asyncio.run(_run())
+
+
+def test_p0_2_and_p0_3_cli_shims_session_sync_large_jsonl_and_agy_telemetry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify >64KB JSONL events, `fermilink-peer` + `fermilink-job-wait` session sync, and `[agy:tool]` formatting."""
+    monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
+
+    # Peer harness (`fake-codex`) verify `--sandbox read-only` is enforced in peer consult/coexplore mode
+    fake_codex = tmp_path / "fake-codex"
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "assert '--sandbox' in sys.argv and 'read-only' in sys.argv and '--skip-git-repo-check' in sys.argv, f'bad argv: {sys.argv}'\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Codex coexplore invariant OK'}}))\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1200, 'output_tokens': 44}}))\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_codex, 0o755)
+    monkeypatch.setenv("FERMILINK_CODEX_BIN", str(fake_codex))
+
+    # Master harness (`fake-agy`) emits a 110KB (>64KB) JSONL line, rich tool_info, and calls both shims!
+    fake_agy = tmp_path / "fake-agy-shims"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, subprocess, sys, time\n"
+        "big_blob = 'X' * 110_000\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'state': 'ACTIVE', 'step_type': 'tool', "
+        "'tool_name': 'read_file', 'tool_info': {'name': 'read_file', 'parameters': {'Path': 'params.json', 'blob': big_blob}}}}), flush=True)\n"
+        "bg = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.15)'])\n"
+        "jw = subprocess.run(['fermilink-job-wait', '--pid', str(bg.pid), '--interval', '0.05'], capture_output=True, text=True, check=True)\n"
+        "pr = subprocess.run(['fermilink-peer', '--mode', 'coexplore', 'Check Pauli-Fierz DSE'], capture_output=True, text=True, check=True)\n"
+        "assert 'Codex coexplore invariant OK' in pr.stdout, pr.stdout\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'Collaborated OK', "
+        "'usage': {'input_tokens': 3000, 'output_tokens': 40}}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_agy, 0o755)
+    monkeypatch.setenv("FERMILINK_AGY_BIN", str(fake_agy))
+
+    async def _run() -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        rt = HarnessRuntime(
+            cwd=ws,
+            config_path=tmp_path / "harness.json",
+            auth_path=tmp_path / "auth.json",
+            sessions_root=tmp_path / "sessions",
+        )
+        rt.config.master = parse_model_spec("harness::agy")
+        rt.config.peers = [parse_model_spec("harness::codex")]
+        rt.config.collab_mode = "coexplore"
+
+        sys_prompt = rt.build_system_prompt(rt.build_tool_registry())
+        assert "<fermilink_cli_helpers>" in sys_prompt
+        assert "fermilink-peer" in sys_prompt
+        assert "<tools>" not in sys_prompt
+
+        events: list[StreamEvent] = []
+        ans = await rt.run_user_turn("Run job and consult peer", on_event=events.append)
+        assert ans is not None and ans.text == "Collaborated OK"
+        assert any(
+            e.kind == "tool_output" and "[agy:read_file] params.json" in e.text
+            for e in events
+        )
+        # Verify both `/jobs` and `/usage` peer stats synced from subprocess shims!
+        assert len(rt.session.tracked_jobs) == 1
+        _m_tot, p_tot, _by_m = rt.session.compute_usage_totals()
+        assert p_tot.input_tokens == 1200
+        assert p_tot.output_tokens == 44
+
+    asyncio.run(_run())
+
+
+def test_p0_4_local_vllm_interleaved_thinking_usage_and_400_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify local OpenAI-compat preserves `reasoning_content`, sends `chat_template_kwargs` + `stream_options`, and falls back on 400."""
+    from fermilink.harness.backends.openai_api import OpenAICompatApiBackend
+    from fermilink.harness.types import ToolCallBlock, ToolResultBlock
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:18127/v1")
+    spec = parse_model_spec("local/chemflow-qwen4")
+    key, url = resolve_api_credentials(spec, auth_path=tmp_path / "auth.json")
+    assert key == "EMPTY"
+    assert url == "http://127.0.0.1:18127/v1"
+    assert parse_model_spec("claude").spec_id == "harness::claude"
+
+    captured_payloads: list[dict] = []
+
+    def vllm_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        # Simulate strict server rejecting `chat_template_kwargs` on call #2 to test transparent retry
+        if len(captured_payloads) == 2 and "chat_template_kwargs" in body:
+            return httpx.Response(
+                400, json={"error": {"message": "Unknown field chat_template_kwargs"}}
+            )
+        chunks = [
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "content": "<think>Deriving spin gap...</think>Triplet ground state."
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ]
+                }
+            ),
+            json.dumps(
+                {
+                    "choices": [],
+                    "usage": {"prompt_tokens": 320, "completion_tokens": 48},
+                }
+            ),
+            "[DONE]",
+        ]
+        sse_text = "".join(f"data: {c}\n\n" for c in chunks)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse_text.encode("utf-8"),
+        )
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(vllm_handler)
+        ) as client:
+            backend = OpenAICompatApiBackend(
+                spec,
+                api_key=key or "EMPTY",
+                base_url="http://local.test/v1",
+                http_client=client,
+            )
+            history = [
+                ChatMessage(role="user", text="Compute O2 spin gap"),
+                ChatMessage(
+                    role="assistant",
+                    text="",
+                    thinking="Prior turn native Qwen4 thought",
+                    tool_calls=[
+                        ToolCallBlock(
+                            id="c1", name="bash", arguments={"command": "python s.py"}
+                        )
+                    ],
+                ),
+                ChatMessage(
+                    role="tool",
+                    tool_results=[
+                        ToolResultBlock(
+                            tool_call_id="c1", name="bash", content="E = -150.33 Ha"
+                        )
+                    ],
+                ),
+            ]
+            # Turn A: vLLM accepts `chat_template_kwargs` & `stream_options`
+            res1 = await backend.stream_turn(
+                system_prompt="Sci",
+                messages=history,
+                tools=[],
+                reasoning_effort="high",
+            )
+            p1 = captured_payloads[0]
+            assert p1["stream_options"] == {"include_usage": True}
+            assert p1["chat_template_kwargs"]["preserve_thinking"] is True
+            assert p1["chat_template_kwargs"]["reasoning_effort"] == "high"
+            # Prior assistant turn MUST carry `reasoning_content`!
+            assert (
+                p1["messages"][2]["reasoning_content"]
+                == "Prior turn native Qwen4 thought"
+            )
+            # Inline `<think>` extracted cleanly + usage reported
+            assert res1.message.thinking == "Deriving spin gap..."
+            assert res1.message.text == "Triplet ground state."
+            assert res1.usage.input_tokens == 320
+            assert res1.usage.output_tokens == 48
+
+            # Turn B: strict server returns 400 on `chat_template_kwargs` -> backend retries cleanly!
+            res2 = await backend.stream_turn(
+                system_prompt="Sci",
+                messages=[ChatMessage(role="user", text="Retry check")],
+                tools=[],
+                reasoning_effort="high",
+            )
+            assert res2.message.text == "Triplet ground state."
+            assert "chat_template_kwargs" not in captured_payloads[-1]
+
+    asyncio.run(_run())
+
+
+def test_p0_5_slurm_scontrol_fallback_and_zero_runpy_warning(monkeypatch) -> None:
+    """Verify `scontrol show job -o` detects COMPLETED jobs without `sacct` and `-m` tools emit zero RuntimeWarning."""
+    import fermilink.harness.tools.job_wait as jw_mod
+
+    def fake_which(cmd: str) -> str | None:
+        if cmd == "sacct":
+            return None
+        if cmd in {"squeue", "scontrol"}:
+            return f"/usr/bin/{cmd}"
+        return None
+
+    def fake_run(argv, **_kwargs):
+        class _R:
+            def __init__(self, rc: int, out: str) -> None:
+                self.returncode = rc
+                self.stdout = out
+
+        if argv[0].endswith("squeue"):
+            return _R(0, "")  # Job already left squeue
+        if argv[0].endswith("scontrol"):
+            return _R(
+                0,
+                "JobId=7325 JobName=fl-qwen4 UserId=taoeli(1000) JobState=COMPLETED Reason=None ExitCode=0:0\n",
+            )
+        return _R(1, "")
+
+    monkeypatch.setattr(jw_mod.shutil, "which", fake_which)
+    monkeypatch.setattr(jw_mod.subprocess, "run", fake_run)
+    assert jw_mod.query_slurm_job_state("7325") == "COMPLETED"
+    monkeypatch.undo()
+
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = repo_src
+    for mod in (
+        "fermilink.harness.tools.job_wait",
+        "fermilink.harness.tools.peer_agents",
+    ):
+        cp = subprocess.run(
+            [sys.executable, "-W", "error::RuntimeWarning", "-m", mod, "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cp.returncode == 0, f"{mod} failed: {cp.stderr}"
+
+
+def test_p1_external_python_probe_coexplore_and_oneshot_slash_cli(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify external VIRTUAL_ENV probing in `/pkg`, `/coexplore`, `/council --no-synth`, and new CLI flags."""
+    from fermilink.harness.packages_catalog import (
+        _probe_external_python_module,
+        probe_local_package_runtime,
+    )
+    from fermilink.harness.tui import build_harness_arg_parser, run_interactive_harness_async
+
+    # 1. Fake active Conda/venv Python reporting a package not installed in FermiLink's interpreter
+    fake_venv = tmp_path / "fake_mxl_env"
+    bin_dir = fake_venv / ("Scripts" if os.name == "nt" else "bin")
+    bin_dir.mkdir(parents=True)
+    fake_py = bin_dir / ("python.exe" if os.name == "nt" else "python")
+    fake_py.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "print(json.dumps({'loc': '/opt/mxl/site-packages/psi4', 'ver': '1.10.0'}))\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_py, 0o755)
+    _probe_external_python_module.cache_clear()
+    monkeypatch.setenv("VIRTUAL_ENV", str(fake_venv))
+    rt_info = probe_local_package_runtime("psi4")
+    assert "Python `psi4` v1.10.0 installed at /opt/mxl/site-packages/psi4" in rt_info
+
+    # 2. Harness CLI parser supports `--pkg`, `--collab coexplore`, `--harness-help`
+    parser = build_harness_arg_parser()
+    parsed = parser.parse_args(
+        ["--pkg", "pyscf,maxwelllink", "--collab", "coexplore", "--harness-help"]
+    )
+    assert parsed.pkg == "pyscf,maxwelllink"
+    assert parsed.collab == "coexplore"
+    assert parsed.harness_help is True
+
+    # 3. `/council --no-synth` in one-shot `-p` mode + `/coexplore` 3-stage workflow
+    fake_codex = tmp_path / "fake-codex-co"
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Shadow map delta_x = 0.5 a_s tau(H-tau)'}}))\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 800, 'output_tokens': 30}}))\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_codex, 0o755)
+    monkeypatch.setenv("FERMILINK_CODEX_BIN", str(fake_codex))
+    monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
+
+    async def _run() -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        rt = HarnessRuntime(
+            cwd=ws,
+            config_path=tmp_path / "harness.json",
+            auth_path=tmp_path / "auth.json",
+            sessions_root=tmp_path / "sessions",
+        )
+        rt.config.peers = [parse_model_spec("harness::codex")]
+        rt.config.animations = False
+
+        # One-shot `-p "/council --coexplore --no-synth Derive r-RESPA shadow map"` runs without calling Master!
+        rc = await run_interactive_harness_async(
+            rt,
+            initial_prompt="/council --coexplore --no-synth Derive r-RESPA shadow map",
+            one_shot=True,
+        )
+        assert rc == 0
+        msgs = rt.session.build_active_messages()
+        assert len(msgs) == 1
+        assert "Shadow map delta_x" in msgs[0].text
+
+        # `/coexplore` produces the 3-stage Co-Derive -> Implement -> Verify followup prompt
+        out: list[str] = []
+        res = await dispatch_slash_command(
+            "/coexplore Symplectic CavMD integrator", runtime=rt, emit=out.append
+        )
+        assert res.followup_master_prompt is not None
+        assert "Co-Derive & Synthesize" in res.followup_master_prompt
+        assert "Stage 1 peer co-exploration is ALREADY complete" in res.followup_master_prompt
+        assert "Verify Invariants" in res.followup_master_prompt
+
+    asyncio.run(_run())
+
+
+def test_openbox_defaults_welcome_tuning_panel_and_local_port_autodetect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import socket
+    from fermilink.harness.config import (
+        is_cli_harness_authenticated,
+        load_harness_config,
+        parse_model_spec,
+        resolve_api_credentials,
+    )
+    from fermilink.harness.ui_widgets import render_welcome_banner
+
+    fake_home = tmp_path / "clean_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("FERMILINK_HOME", str(fake_home / ".fermilink"))
+    monkeypatch.delenv("FERMILINK_LOCAL_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    # Cold-start open-box config defaults to `coexplore` collaboration policy
+    cfg = load_harness_config(
+        config_path=fake_home / ".fermilink" / "harness.json",
+        auth_path=fake_home / ".fermilink" / "auth.json",
+    )
+    assert cfg.collab_mode == "coexplore"
+
+    # CLI auth detection distinguishes logged-in vs unauthenticated binaries
+    monkeypatch.setenv("CODEX_HOME", str(fake_home / ".codex"))
+    assert is_cli_harness_authenticated("codex") is False
+    (fake_home / ".codex").mkdir()
+    (fake_home / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
+    assert is_cli_harness_authenticated("codex") is True
+
+    # Local endpoint auto-detects open localhost server port
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    try:
+        monkeypatch.setattr(
+            "fermilink.harness.config._LOCAL_SERVER_CANDIDATE_PORTS", (port,)
+        )
+        key, url = resolve_api_credentials(
+            parse_model_spec("local/qwen4-base"),
+            auth_path=fake_home / ".fermilink" / "auth.json",
+        )
+        assert key == "EMPTY"
+        assert url == f"http://127.0.0.1:{port}/v1"
+    finally:
+        srv.close()
+
+    # Starting panel renders explicit 3-switch Quick Research Tuning box
+    render_welcome_banner(
+        version="0.4.0",
+        master_label="harness::agy",
+        effort="high",
+        peers_summary="off",
+        pkg_summary="off",
+        animate=False,
+        use_color=False,
+    )
+    captured = capsys.readouterr().out
+    assert "Quick Research Tuning" in captured
+    assert "/pkg pyscf maxwelllink" in captured
+    assert "(currently off)" in captured
+    assert "/coexplore <goal>" in captured
+    assert "(run /peers first)" in captured
+    assert "/reasoning high" in captured
+    assert "/local" in captured
+
+
+def test_pi_open_source_harness_master_plus_one_peer_and_cli_resume_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `harness::pi`, auto `Master + 1 Peer` discovery, and multi-turn `--resume` delta caching."""
+    from fermilink.harness.config import select_default_master_and_peers
+    from fermilink.harness.tui import build_harness_arg_parser
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
+        "tok", encoding="utf-8"
+    )
+    (fake_home / ".pi" / "agent" / "bin").mkdir(parents=True)
+    (fake_home / ".pi" / "agent" / "auth.json").write_text(
+        '{"anthropic": {"key": "k"}}', encoding="utf-8"
+    )
+    (fake_home / ".local" / "share" / "opencode").mkdir(parents=True)
+    (fake_home / ".local" / "share" / "opencode" / "auth.json").write_text(
+        "{}", encoding="utf-8"
+    )
+
+    argv_log = tmp_path / "agy_argv.jsonl"
+    fake_agy = tmp_path / "fake-agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"with open({str(argv_log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "resumed = '--resume' in sys.argv\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-cache-99'}))\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': 'conv-cache-99', 'state': 'DONE', 'step_type': 'agent_response', 'text_delta': 'TURN2' if resumed else 'TURN1', 'usage': {'input_tokens': 120 if resumed else 900, 'output_tokens': 10, 'cache_read_tokens': 2400 if resumed else 600}}}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'conv-cache-99', 'status': 'SUCCESS', 'response': 'TURN2' if resumed else 'TURN1', 'usage': {'input_tokens': 1020 if resumed else 900, 'output_tokens': 20 if resumed else 10, 'cache_read_tokens': 3000 if resumed else 600}}}))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    fake_pi = fake_home / ".pi" / "agent" / "bin" / "pi"
+    fake_pi.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "assert '--mode' in sys.argv and 'json' in sys.argv and '--system-prompt' in sys.argv\n"
+        "print(json.dumps({'type': 'session', 'version': 3, 'id': 'pi-sess-1'}))\n"
+        "print(json.dumps({'type': 'message_update', 'assistantMessageEvent': {'type': 'thinking_delta', 'delta': 'Pi thinking'}}))\n"
+        "print(json.dumps({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'Pi answer OK'}}))\n"
+        "print(json.dumps({'type': 'turn_end', 'message': {'role': 'assistant', 'usage': {'input': 80, 'output': 12, 'cacheRead': 420, 'cacheWrite': 0, 'cost': {'total': 0.001}}}}))\n",
+        encoding="utf-8",
+    )
+    fake_pi.chmod(0o755)
+
+    fake_opencode = tmp_path / "fake-opencode"
+    fake_opencode.write_text(f"#!{sys.executable}\nprint('ok')\n", encoding="utf-8")
+    fake_opencode.chmod(0o755)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("FERMILINK_HOME", str(fake_home / ".fermilink"))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("FERMILINK_AGY_BIN", str(fake_agy))
+    monkeypatch.setenv("FERMILINK_OPENCODE_BIN", str(fake_opencode))
+    for k in (
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # 1. Auto-loads Master + exactly ONE complementary Peer across installed local harnesses (including `pi`!)
+    master, peers = select_default_master_and_peers(
+        auth_path=fake_home / ".fermilink" / "auth.json"
+    )
+    assert master.spec_id == "harness::agy"
+    assert len(peers) == 1
+    assert peers[0].spec_id == "harness::pi"
+
+    # 2. `--reasoning` flag works (alongside `--thinking` backward-compatible alias)
+    parser = build_harness_arg_parser()
+    assert parser.parse_args(["--reasoning", "xhigh"]).reasoning == "xhigh"
+    assert parser.parse_args(["--thinking", "low"]).reasoning == "low"
+
+    async def _run() -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        rt = HarnessRuntime(
+            cwd=ws,
+            config_path=fake_home / "harness.json",
+            auth_path=fake_home / "auth.json",
+            sessions_root=fake_home / "sessions",
+        )
+        rt.config.master = parse_model_spec("harness::agy")
+
+        # Turn 1: establishes native `conv-cache-99`
+        r1 = await rt.run_user_turn("Derive Rabi frequency")
+        assert r1 is not None and r1.text == "TURN1"
+        assert r1.usage is not None and r1.usage.input_tokens == 900
+
+        # Turn 2: passes `--resume conv-cache-99` with ONLY delta prompt (no `<fermilink_cli_helpers>` repeat)
+        # and does NOT double-count cumulative `result.usage`!
+        r2 = await rt.run_user_turn("Now add cavity loss kappa")
+        assert r2 is not None and r2.text == "TURN2"
+        assert r2.usage is not None
+        assert r2.usage.input_tokens == 120
+        assert r2.usage.cache_read_tokens == 2400
+
+        recorded_calls = [
+            json.loads(ln) for ln in argv_log.read_text(encoding="utf-8").splitlines()
+        ]
+        assert "--resume" not in recorded_calls[0]
+        assert "--resume" in recorded_calls[1]
+        idx_res = recorded_calls[1].index("--resume")
+        assert recorded_calls[1][idx_res + 1] == "conv-cache-99"
+        turn2_prompt = recorded_calls[1][-1]
+        assert turn2_prompt == "Now add cavity loss kappa"
+        assert "<fermilink_cli_helpers>" not in turn2_prompt
+
+        # 3. Switch Master to open-source `pi` harness (`parse_model_spec("pi")`)
+        out: list[str] = []
+        await dispatch_slash_command("/reasoning medium", runtime=rt, emit=out.append)
+        assert rt.config.reasoning_effort == "medium"
+        rt.config.master = parse_model_spec("pi")
+        r_pi = await rt.run_user_turn("Check units via Pi")
+        assert r_pi is not None and r_pi.text == "Pi answer OK"
+        assert r_pi.thinking == "Pi thinking"
+        assert r_pi.usage is not None and r_pi.usage.cache_read_tokens == 420
+
+    asyncio.run(_run())
+
+
+def test_automatic_local_llm_setup_with_helper_agent_and_user_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `/local` probes hardware, consults helper agent, pulls checkpoint, and binds `local/<model>`."""
+    from fermilink.harness.local_llm import (
+        GpuDeviceInfo,
+        LocalCheckpointInfo,
+        LocalLlmEnvironment,
+    )
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("FERMILINK_HOME", str(fake_home / ".fermilink"))
+
+    # Fake helper agent (`agy`) that recommends an exact local LLM JSON plan
+    fake_agy = tmp_path / "fake-agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "plan = '<local_llm_plan>' + json.dumps({\n"
+        "  'can_deploy': True,\n"
+        "  'engine': 'ollama',\n"
+        "  'model_source': 'qwen2.5-coder:14b',\n"
+        "  'served_model_name': 'qwen2.5-coder:14b',\n"
+        "  'base_url': 'http://127.0.0.1:19434/v1',\n"
+        "  'context_window': 32768,\n"
+        "  'estimated_vram_gb': 10.5,\n"
+        "  'rationale': 'Fits 24 GB GPU with fast KV cache headroom.'\n"
+        "}) + '</local_llm_plan>'\n"
+        "print(json.dumps({'event': 'result', 'result': {'response': plan, 'usage': {'input_tokens': 100, 'output_tokens': 50}}}))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("FERMILINK_AGY_BIN", str(fake_agy))
+
+    pulled_log = tmp_path / "pulled.txt"
+    fake_ollama = tmp_path / "fake-ollama"
+    fake_ollama.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1] == 'pull':\n"
+        f"    open({str(pulled_log)!r}, 'w').write(sys.argv[2])\n"
+        "    sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_ollama.chmod(0o755)
+
+    fake_env = LocalLlmEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        cpu_cores=16,
+        total_ram_gb=64.0,
+        available_ram_gb=48.0,
+        free_disk_gb=200.0,
+        apple_unified_memory=False,
+        slurm_available=False,
+        inside_slurm_job=False,
+        gpus=[GpuDeviceInfo(index=0, name="RTX 4090", total_vram_gb=24.0, free_vram_gb=23.5)],
+        engines={"ollama": str(fake_ollama)},
+        running_servers=[],
+        local_checkpoints=[
+            LocalCheckpointInfo(name="qwen2.5-coder:14b", path_or_tag="qwen2.5-coder:14b", source="ollama")
+        ],
+    )
+    monkeypatch.setattr(
+        "fermilink.harness.commands.probe_local_llm_environment",
+        lambda _cwd=None: fake_env,
+    )
+
+    async def _fake_wait_server(base_url, **_kwargs):
+        return True, ["qwen2.5-coder:14b"]
+
+    monkeypatch.setattr(
+        "fermilink.harness.local_llm._wait_for_openai_server", _fake_wait_server
+    )
+
+    async def _run() -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        rt = HarnessRuntime(
+            cwd=ws,
+            config_path=fake_home / "harness.json",
+            auth_path=fake_home / "auth.json",
+            sessions_root=fake_home / "sessions",
+        )
+        out: list[str] = []
+        await dispatch_slash_command(
+            "/local auto --helper harness::agy qwen2.5-coder:14b",
+            runtime=rt,
+            emit=out.append,
+        )
+        joined = "\n".join(out)
+        assert "harness::agy" in joined
+        assert "qwen2.5-coder:14b" in joined
+        assert pulled_log.read_text(encoding="utf-8") == "qwen2.5-coder:14b"
+        assert rt.config.master.spec_id == "local/qwen2.5-coder:14b"
+
+    asyncio.run(_run())
+
+
+def test_live_mid_reasoning_user_steering_interrupts_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `runtime.steer_active_turn(...)` interrupts an in-flight reasoning stream and steers immediately."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("FERMILINK_HOME", str(fake_home / ".fermilink"))
+
+    # Fake slow-reasoning `agy` that sleeps 4s on Turn 1 unless interrupted, then answers immediately on steered Turn 2!
+    fake_agy = tmp_path / "fake-slow-agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "prompt = sys.argv[-1]\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-steer-7'}), flush=True)\n"
+        "if 'use atomic units' in prompt.lower():\n"
+        "    print(json.dumps({'event': 'result', 'result': {'conversation_id': 'conv-steer-7', 'response': 'Steered to atomic units OK', 'usage': {'input_tokens': 50, 'output_tokens': 8}}}), flush=True)\n"
+        "else:\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'thinking', 'thinking_delta': 'Long initial derivation...'}}), flush=True)\n"
+        "    time.sleep(5.0)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("FERMILINK_AGY_BIN", str(fake_agy))
+
+    async def _run() -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        rt = HarnessRuntime(
+            cwd=ws,
+            config_path=fake_home / "harness.json",
+            auth_path=fake_home / "auth.json",
+            sessions_root=fake_home / "sessions",
+        )
+        rt.config.master = parse_model_spec("harness::agy")
+
+        saw_thinking = asyncio.Event()
+
+        def _on_ev(ev: StreamEvent) -> None:
+            if ev.kind == "thinking_delta":
+                saw_thinking.set()
+
+        turn_task = asyncio.create_task(
+            rt.run_user_turn("Derive harmonic oscillator in SI units", on_event=_on_ev)
+        )
+        await asyncio.wait_for(saw_thinking.wait(), timeout=3.0)
+        interrupted = rt.steer_active_turn("Switch immediately and use atomic units!")
+        assert interrupted is True
+        final_msg = await asyncio.wait_for(turn_task, timeout=4.0)
+        assert final_msg is not None
+        assert final_msg.text == "Steered to atomic units OK"
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX PTY split-pane TUI test")
+def test_pty_split_pane_tui_clickable_gray_procedure_box_and_separated_input(
+    tmp_path: Path,
+) -> None:
+    """Verify fullscreen split-pane TUI renders separated input box & folds gray Procedure box on click/Ctrl+O."""
+    import fcntl
+    import pty
+    import select
+    import struct
+    import termios
+    import time
+
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    fake_agy = tmp_path / "fake-tui-agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'c1'}))\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'thinking', 'thinking_delta': 'UNIQUE_LONG_PROCEDURE_THOUGHT_LINE'}}))\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'state': 'ACTIVE', 'step_type': 'run_command', 'tool_name': 'run_command', 'tool_info': {'parameters': {'CommandLine': 'pytest -q'}}}}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c1', 'response': 'FINAL_SCIENTIFIC_ANSWER', 'usage': {'input_tokens': 40, 'output_tokens': 10}}}))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 110, 0, 0))
+
+    script = (
+        "import asyncio\n"
+        "from pathlib import Path\n"
+        "from fermilink.harness.config import parse_model_spec\n"
+        "from fermilink.harness.loop import HarnessRuntime\n"
+        "from fermilink.harness.tui import run_interactive_harness_async\n"
+        f"ws = Path({str(tmp_path)!r}) / 'ws'\n"
+        "ws.mkdir(exist_ok=True)\n"
+        f"rt = HarnessRuntime(cwd=ws, config_path=Path({str(tmp_path)!r})/'h.json', auth_path=Path({str(tmp_path)!r})/'a.json', sessions_root=Path({str(tmp_path)!r})/'s')\n"
+        "rt.config.master = parse_model_spec('harness::agy')\n"
+        "asyncio.run(run_interactive_harness_async(rt, initial_prompt='Test query', tui_mode='fullscreen'))\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = repo_src
+    env["TERM"] = "xterm-256color"
+    env["FERMILINK_AGY_BIN"] = str(fake_agy)
+    env["FERMILINK_HOME"] = str(tmp_path / ".fl")
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    buf = b""
+
+    def _drain_until(needle: bytes, timeout: float = 5.0) -> bool:
+        nonlocal buf
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r, _, _ = select.select([master_fd], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(master_fd, 16384)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                if needle in buf:
+                    return True
+        return needle in buf
+
+    try:
+        assert _drain_until(b"FINAL_SCIENTIFIC_ANSWER", timeout=6.0)
+        decoded_initial = buf.decode("utf-8", errors="replace")
+        assert "Procedure #1" in decoded_initial
+        assert "UNIQUE_LONG_PROCEDURE_THOUGHT_LINE" in decoded_initial
+        assert "Input (Enter: send" in decoded_initial
+
+        # 1. Press Ctrl+O (`\x0f`) to collapse the gray procedure box -> diff emits `expand`
+        buf = b""
+        os.write(master_fd, b"\x0f")
+        assert _drain_until(b"expand", timeout=3.0)
+
+        # 2. Send an actual SGR mouse click (`MOUSE_DOWN` + `MOUSE_UP`) on the collapsed gray Procedure box row
+        # Banner=11 rows + blank + user_rule + user_text + blank -> Procedure #1 sits around row 16 on 32x110 screen
+        buf = b""
+        for row_y in range(13, 21):
+            os.write(
+                master_fd,
+                f"\x1b[<0;12;{row_y}M\x1b[<0;12;{row_y}m".encode("ascii"),
+            )
+            if _drain_until(b"UNIQUE_LONG_PROCEDURE_THOUGHT_LINE", timeout=0.25):
+                break
+        assert b"UNIQUE_LONG_PROCEDURE_THOUGHT_LINE" in buf
+
+        # Clean exit via Ctrl+D (`\x04`)
+        os.write(master_fd, b"\x04")
+        proc.wait(timeout=4.0)
+        assert proc.returncode == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        os.close(master_fd)
+
+
+def test_latest_codex_toml_profiles_migrations_keyring_auth_and_gpt6_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify TOML profile + migration parsing, OS keyring `codex login status`, and `gpt-6.3-astra` routing."""
+    from fermilink.cli import zero_arg
+    from fermilink.harness.config import (
+        _probe_codex_login_status_cmd,
+        is_cli_harness_authenticated,
+        list_cli_harness_models,
+        parse_model_spec,
+        probe_codex_local_state,
+        resolve_codex_model_and_effort,
+    )
+
+    _probe_codex_login_status_cmd.cache_clear()
+    fake_home = tmp_path / "home"
+    codex_home = fake_home / ".codex"
+    codex_home.mkdir(parents=True)
+
+    # Simulate OS Keyring auth (NO `auth.json` on disk, `codex login status` reports "Logged in using ChatGPT")
+    fake_codex = tmp_path / "fake-codex"
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if sys.argv[1:3] == ['login', 'status']:\n"
+        "    print('Logged in using ChatGPT')\n"
+        "    sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+
+    (codex_home / "config.toml").write_text(
+        'profile = "sci"\n'
+        '[profiles.sci]\n'
+        'model = "gpt-6.2-old"\n'
+        'model_reasoning_effort = "max"\n'
+        '[notice.model_migrations]\n'
+        '"gpt-6.2-old" = "gpt-6.3-astra"\n',
+        encoding="utf-8",
+    )
+    (codex_home / "models_cache.json").write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "gpt-6.3-astra",
+                        "description": "Latest frontier model",
+                        "visibility": "list",
+                        "context_window": 272000,
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "medium"},
+                            {"effort": "high"},
+                            {"effort": "xhigh"},
+                            {"effort": "max"},
+                        ],
+                    },
+                    {
+                        "slug": "gpt-6.2-sol",
+                        "description": "500k context model",
+                        "visibility": "list",
+                        "context_window": 500000,
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "medium"},
+                            {"effort": "high"},
+                        ],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("FERMILINK_CODEX_BIN", str(fake_codex))
+    for k in ("OPENAI_API_KEY", "CODEX_API_KEY", "FERMILINK_OPENAI_API_KEY", "FERMILINK_CODEX_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+    # 1. Keyring auth detected in BOTH `harness.config` and `zero_arg` (`fermilink --status`)
+    assert is_cli_harness_authenticated("codex") is True
+    assert zero_arg._probe_provider_auth_state("codex", binary_found=True) == "ready"
+
+    # 2. TOML profile + `[notice.model_migrations]` resolves `gpt-6.2-old` -> `gpt-6.3-astra`
+    state = probe_codex_local_state()
+    assert state.configured_model == "gpt-6.3-astra"
+    assert state.configured_reasoning_effort == "max"
+
+    # 3. Bare `gpt-6.3-astra` / `gpt-6.2-sol` routes to `harness::codex/<slug>` with exact context_window
+    spec_astra = parse_model_spec("gpt-6.3-astra")
+    assert spec_astra.spec_id == "harness::codex/gpt-6.3-astra"
+    assert spec_astra.context_window == 272_000
+
+    spec_sol = parse_model_spec("gpt-6.2-sol")
+    assert spec_sol.spec_id == "harness::codex/gpt-6.2-sol"
+    assert spec_sol.context_window == 500_000
+
+    # 4. Reasoning effort clamps safely per model (`max` allowed on astra, clamped to `high` on sol)
+    assert resolve_codex_model_and_effort("gpt-6.2-old", "max") == (
+        "gpt-6.3-astra",
+        "max",
+        272_000,
+    )
+    assert resolve_codex_model_and_effort("gpt-6.2-sol", "max") == (
+        "gpt-6.2-sol",
+        "high",
+        500_000,
+    )
+
+    # 5. If `config.toml` omits `model` completely, falls back to top `models_cache.json` default (`gpt-6.3-astra`)
+    (codex_home / "config.toml").write_text('service_tier = "default"\n', encoding="utf-8")
+    assert probe_codex_local_state().configured_model == "gpt-6.3-astra"
+    models = list_cli_harness_models("codex")
+    assert models[0][0].spec_id == "harness::codex"
+    assert "gpt-6.3-astra" in models[0][1]

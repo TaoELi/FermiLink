@@ -123,25 +123,10 @@ def _resolve_provider_binary_for_probe(provider: str) -> tuple[str, str | None]:
 def _probe_provider_auth_state(provider: str, *, binary_found: bool) -> str:
     if not binary_found:
         return "missing"
-    if provider != "codex":
-        return "unknown"
 
-    auth_mode = (
-        (os.getenv("FERMILINK_CODEX_AUTH_MODE") or os.getenv("CODEX_AUTH_MODE") or "")
-        .strip()
-        .lower()
-    )
-    if auth_mode in _ZERO_ARG_CODEX_AUTH_MODES:
-        return "ready"
+    from fermilink.harness.config import is_cli_harness_authenticated
 
-    key = (
-        os.getenv("FERMILINK_CODEX_API_KEY")
-        or os.getenv("FERMILINK_OPENAI_API_KEY")
-        or os.getenv("CODEX_API_KEY")
-        or os.getenv("OPENAI_API_KEY")
-        or ""
-    ).strip()
-    if key and key not in _ZERO_ARG_CODEX_PLACEHOLDER_KEYS:
+    if is_cli_harness_authenticated(provider):
         return "ready"
     return "unknown"
 

@@ -19,7 +19,7 @@ DEFAULT_SANDBOX_MODE = "workspace-write"
 
 SUPPORTED_PROVIDERS = ("codex", "claude", "gemini", "opencode")
 SUPPORTED_SANDBOX_POLICIES = ("enforce", "bypass")
-SUPPORTED_REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
+SUPPORTED_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 ENV_PROVIDER = "FERMILINK_AGENT_PROVIDER"
 ENV_SANDBOX_POLICY = "FERMILINK_AGENT_SANDBOX_POLICY"

@@ -22,6 +22,14 @@ from fermilink.harness.config import (
     save_stored_auth,
 )
 from fermilink.harness.formatting import render_grayscale_compact_card
+from fermilink.harness.local_llm import (
+    deploy_and_bind_local_llm,
+    format_local_llm_plan_summary,
+    get_managed_local_llm_status,
+    plan_local_llm_setup,
+    probe_local_llm_environment,
+    stop_managed_local_llm,
+)
 from fermilink.harness.loop import HarnessRuntime
 from fermilink.harness.packages_catalog import (
     auto_discover_scientific_package,
@@ -40,6 +48,7 @@ from fermilink.harness.tools.job_wait import (
 from fermilink.harness.types import (
     SUPPORTED_COLLAB_MODES,
     SUPPORTED_REASONING_LEVELS,
+    ChatMessage,
     ModelSpec,
     format_compact_tokens,
 )
@@ -54,70 +63,49 @@ from fermilink.harness.ui_widgets import (
 )
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
-    (
-        "/model",
-        "Interactive model & harness picker (Direct APIs + harness::codex/claude/agy)",
-    ),
-    (
-        "/thinking",
-        "Interactive reasoning effort picker (`off`, `low`, `medium`, `high`, `xhigh`)",
-    ),
-    ("/login", "Interactive API key / local endpoint setup"),
-    ("/peers", "Interactive multi-provider peer selector for concurrent collaboration"),
-    (
-        "/collab",
-        "Select multi-agent collaboration policy (`off`, `consult`, `audit`, `compete`)",
-    ),
-    (
-        "/council",
-        "Query all peer models concurrently (`/council [--debate|--audit] <question>`)",
-    ),
-    (
-        "/pkg",
-        "Official scientific package catalog, auto-link search & reasoning grounding",
-    ),
-    (
-        "/hpc",
-        "Inspect or set active SLURM profile (`/hpc <HPC_PROFILE.json>` or `/hpc off`)",
-    ),
-    (
-        "/jobs",
-        "Show and refresh tracked background PIDs and SLURM jobs (`/jobs [clear]`)",
-    ),
-    ("/memory", "Show or initialize `projects/memory.md` persistent research ledger"),
-    (
-        "/usage",
-        "Show cumulative token and USD cost breakdown across Master and Peer models",
-    ),
-    (
-        "/compact",
-        "Scientifically compact conversation context (rendered in clean grayscale)",
-    ),
-    ("/tree", "Show conversation branch checkpoints in the current session"),
-    ("/fork", "Branch hypothesis from an earlier checkpoint ID (`/fork <id>`)"),
-    ("/new", "Start a fresh session in this workspace (`/new [name]`)"),
-    ("/resume", "Interactive picker to resume a saved session in this workspace"),
-    ("/anim", "Toggle scientific cartoon & spinner animations (`/anim [on|off]`)"),
-    ("/help", "Show all slash commands and keyboard shortcuts"),
-    ("/quit", "Exit FermiLink (`Ctrl+Z` or `Ctrl+D`)"),
+    ("/model", "Select model or local harness"),
+    ("/reasoning", "Set reasoning level (off..max)"),
+    ("/local", "Auto-setup & serve local LLM"),
+    ("/peers", "Select concurrent peer agents"),
+    ("/collab", "Set peer collaboration mode"),
+    ("/coexplore", "Co-derive, implement & verify"),
+    ("/council", "Query peer agents concurrently"),
+    ("/pkg", "Ground domain scientific packages"),
+    ("/hpc", "Configure SLURM cluster profile"),
+    ("/jobs", "Show tracked PIDs & SLURM jobs"),
+    ("/memory", "Inspect projects/memory.md"),
+    ("/usage", "Show token & cost breakdown"),
+    ("/compact", "Compact conversation context"),
+    ("/fold", "Collapse or expand procedure boxes"),
+    ("/tree", "Navigate session checkpoints"),
+    ("/fork", "Branch from an earlier turn"),
+    ("/new", "Start a new session"),
+    ("/resume", "Resume another session"),
+    ("/login", "Configure API credentials"),
+    ("/anim", "Toggle terminal animations"),
+    ("/help", "Show commands & shortcuts"),
+    ("/quit", "Quit FermiLink"),
 )
 
 _BACK_SENTINEL = "__BACK_TO_STAGE_1__"
 _CUSTOM_MODEL_SENTINEL = "__CUSTOM_MODEL_ID__"
+_AUTO_LOCAL_SENTINEL = "__AUTO_SETUP_LOCAL_LLM__"
 
 _COLLAB_DESCRIPTIONS: dict[str, str] = {
-    "off": "Single Master model only (disable automatic peer calls)",
-    "consult": "Blind parallel peer panel on complex hypotheses & solver issues",
-    "audit": "Adversarial cross-provider verification of equations, decks & plots",
-    "compete": "Isolated trial workdirs (`projects/trials/`) for competing schemes",
+    "off": "Single master model",
+    "coexplore": "Complementary co-derivation",
+    "consult": "Parallel peer consultation",
+    "audit": "Invariance & spec audit",
+    "compete": "Isolated trial workdirs",
 }
 
 _REASONING_DESCRIPTIONS: dict[str, str] = {
-    "off": "Fastest response, no extended thinking budget",
-    "low": "Light reasoning (~1k-2k thinking tokens)",
-    "medium": "Balanced reasoning (~4k thinking tokens)",
-    "high": "Deep scientific & mathematical reasoning (~8k-10k thinking tokens)",
-    "xhigh": "Maximum derivation & debugging depth (~16k-20k thinking tokens)",
+    "off": "No extended reasoning",
+    "low": "Fast light reasoning",
+    "medium": "Balanced reasoning",
+    "high": "Deep derivations",
+    "xhigh": "Extra-high reasoning depth",
+    "max": "Maximum frontier reasoning",
 }
 
 
@@ -128,6 +116,7 @@ class SlashCommandResult:
     handled: bool = True
     should_exit: bool = False
     followup_master_prompt: str | None = None
+    ui_action: str | None = None
 
 
 async def pick_model_spec_interactively(
@@ -211,14 +200,21 @@ async def pick_model_spec_interactively(
             stage2_items.append(
                 ChoiceItem(
                     value=_CUSTOM_MODEL_SENTINEL,
-                    label=f"✎ Enter custom model ID for harness::{prov_name}...",
-                    detail="Type any model name supported by this CLI harness",
+                    label="✎ Custom model ID...",
+                    detail=f"harness::{prov_name}",
                 )
             )
-            subtitle = (
-                f"Harness: harness::{prov_name} • Overrides default model when selected"
-            )
+            subtitle = f"harness::{prov_name}"
         else:
+            if prov_name == "local":
+                stage2_items.append(
+                    ChoiceItem(
+                        value=_AUTO_LOCAL_SENTINEL,
+                        label="⚡ Auto-setup best local LLM...",
+                        detail="Detect GPU/RAM & deploy checkpoint",
+                        badge="AUTO",
+                    )
+                )
             entries = await fetch_live_api_models(
                 prov_name,
                 auth_path=runtime.auth_path,
@@ -243,16 +239,14 @@ async def pick_model_spec_interactively(
             stage2_items.append(
                 ChoiceItem(
                     value=_CUSTOM_MODEL_SENTINEL,
-                    label=f"✎ Enter custom model ID for {prov_name}...",
-                    detail="Type any model ID available on this API endpoint",
+                    label="✎ Custom model ID...",
+                    detail=prov_name,
                 )
             )
-            subtitle = (
-                f"Direct API: {prov_name} (minimal prompt + native scientific tools)"
-            )
+            subtitle = f"API: {prov_name}"
 
         picked_model = interactive_select(
-            f"Select Model ({'harness::' + prov_name if backend_kind == 'harness' else prov_name})",
+            f"Model ({'harness::' + prov_name if backend_kind == 'harness' else prov_name})",
             stage2_items,
             subtitle=subtitle,
             allow_back=(initial_source is None),
@@ -263,6 +257,30 @@ async def pick_model_spec_interactively(
             source = None
             continue
         if picked_model is None:
+            return None
+
+        if picked_model == _AUTO_LOCAL_SENTINEL:
+            try:
+                hint_in = builtins.input(
+                    "Optional model preference (press Enter for automatic best choice): "
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                return None
+            env = probe_local_llm_environment(runtime.cwd)
+            plan = await plan_local_llm_setup(
+                env,
+                cwd=runtime.cwd,
+                user_model_hint=hint_in or None,
+                auth_path=runtime.auth_path,
+                http_client=runtime.http_client,
+            )
+            ok, deployed_spec, msg = await deploy_and_bind_local_llm(
+                plan, env, auth_path=runtime.auth_path
+            )
+            print(format_local_llm_plan_summary(env, plan))
+            print(msg)
+            if ok and deployed_spec is not None:
+                return deployed_spec
             return None
 
         if picked_model == _CUSTOM_MODEL_SENTINEL:
@@ -421,22 +439,145 @@ async def dispatch_slash_command(
         return SlashCommandResult(handled=True, should_exit=True)
 
     if cmd == "/help":
-        lines = ["FermiLink Scientific Agent Harness — Slash Commands:"]
+        lines = ["Slash Commands:"]
         for name, desc in SLASH_COMMANDS:
-            lines.append(f"  {name:<11} {desc}")
-        lines.append("\nShortcuts & Prefixes:")
-        lines.append("  Ctrl+L          Open interactive `/model` picker")
-        lines.append("  Shift+Tab       Cycle reasoning level (`off`..`xhigh`)")
-        lines.append("  @path/to/file   Attach code, data, or plot image (.png/.jpg)")
-        lines.append("  !command        Run shell command & include output in session")
-        lines.append(
-            "  !!command       Run shell command locally (excluded from context)"
-        )
-        lines.append(
-            "  Ctrl+C          Interrupt active stream or wake `job_wait` early"
-        )
-        lines.append("  Ctrl+Z          Quit FermiLink agent harness")
+            lines.append(f"  {name:<12} {desc}")
+        lines.append("\nShortcuts:")
+        lines.append("  Ctrl+L       Select model (`/model`)")
+        lines.append("  Shift+Tab    Cycle reasoning level")
+        lines.append("  Ctrl+O       Fold/unfold gray procedure boxes (or click box)")
+        lines.append("  @file        Attach file or plot (.png/.jpg)")
+        lines.append("  !cmd / !!cmd Run shell (in context / local only)")
+        lines.append("  Ctrl+C       Abort active turn")
+        lines.append("  Ctrl+Z       Suspend to shell (`fg` to resume)")
+        lines.append("  Ctrl+D       Quit FermiLink")
         emit("\n".join(lines))
+        return SlashCommandResult()
+
+    if cmd == "/fold":
+        sub = args[0].strip().lower() if args else "toggle"
+        if sub in {"all", "collapse", "hide", "close"}:
+            return SlashCommandResult(handled=True, ui_action="fold_all")
+        if sub in {"open", "expand", "show", "unfold"}:
+            return SlashCommandResult(handled=True, ui_action="fold_open")
+        return SlashCommandResult(handled=True, ui_action="fold_toggle")
+
+    if cmd == "/local":
+        sub = args[0].strip().lower() if args else ""
+        helper_override: ModelSpec | None = None
+        rem_args = list(args)
+        if "--helper" in rem_args:
+            h_idx = rem_args.index("--helper")
+            if h_idx + 1 < len(rem_args):
+                try:
+                    helper_override = parse_model_spec(rem_args[h_idx + 1])
+                except ValueError as exc:
+                    emit(f"Error: {exc}")
+                    return SlashCommandResult()
+                del rem_args[h_idx : h_idx + 2]
+        sub = rem_args[0].strip().lower() if rem_args else ""
+
+        if not sub and is_real_tty():
+            st = get_managed_local_llm_status()
+            st_badge = "RUNNING" if (st and st.get("alive")) else ""
+            local_items = [
+                ChoiceItem(
+                    value="auto",
+                    label="⚡ Auto-setup best local LLM",
+                    detail="Detect GPU/RAM, pick model & serve",
+                ),
+                ChoiceItem(
+                    value="hint",
+                    label="✎ Auto-setup specific model...",
+                    detail="Enter HF repo, Ollama tag, or path",
+                ),
+                ChoiceItem(
+                    value="plan",
+                    label="🔍 Hardware & agent plan",
+                    detail="Preview recommendation without launching",
+                ),
+                ChoiceItem(
+                    value="stop",
+                    label="⏹ Stop managed local server",
+                    detail=st.get("base_url", "") if st else "none active",
+                    badge=st_badge,
+                ),
+            ]
+            picked_act = interactive_select("Local LLM Setup (/local)", local_items)
+            if not picked_act:
+                return SlashCommandResult()
+            if picked_act == "hint":
+                try:
+                    typed = builtins.input("Model name, tag, or checkpoint path: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    return SlashCommandResult()
+                rem_args = ["auto", typed] if typed else ["auto"]
+                sub = "auto"
+            else:
+                rem_args = [picked_act]
+                sub = picked_act
+
+        if sub == "status":
+            st = get_managed_local_llm_status()
+            env = probe_local_llm_environment(runtime.cwd)
+            if st:
+                emit(
+                    f"Managed local server: `{st.get('served_model_name')}` via `{st.get('engine')}` "
+                    f"at `{st.get('base_url')}` (PID {st.get('pid')}, alive={st.get('alive')})."
+                )
+            elif env.running_servers:
+                srvs = ", ".join(
+                    f"{s.base_url} ({','.join(s.models[:3]) or 'online'})"
+                    for s in env.running_servers
+                )
+                emit(f"Detected running local server(s): {srvs}")
+            else:
+                emit("No running local LLM server detected. Run `/local auto` or `/local plan`.")
+            return SlashCommandResult()
+
+        if sub == "stop":
+            emit(stop_managed_local_llm())
+            return SlashCommandResult()
+
+        plan_only = sub == "plan"
+        if sub in {"auto", "plan"}:
+            hint_str = " ".join(rem_args[1:]).strip() or None
+        else:
+            hint_str = " ".join(rem_args).strip() or None
+
+        animator = FermiCartoonAnimator(enabled=runtime.config.animations)
+        animator.start("thinking", "Probing local hardware & planning optimal local LLM...")
+        try:
+            env = probe_local_llm_environment(runtime.cwd)
+            plan = await plan_local_llm_setup(
+                env,
+                cwd=runtime.cwd,
+                user_model_hint=hint_str,
+                helper_spec=helper_override,
+                auth_path=runtime.auth_path,
+                http_client=runtime.http_client,
+                on_status=lambda s: animator.set_state("thinking", s),
+            )
+            summary_txt = format_local_llm_plan_summary(env, plan)
+            if plan_only:
+                await animator.stop()
+                emit(summary_txt)
+                return SlashCommandResult()
+
+            ok, deployed_spec, deploy_msg = await deploy_and_bind_local_llm(
+                plan,
+                env,
+                auth_path=runtime.auth_path,
+                on_status=lambda s: animator.set_state("tool", s),
+            )
+        finally:
+            await animator.stop()
+
+        emit(f"{summary_txt}\n{deploy_msg}")
+        if ok and deployed_spec is not None:
+            runtime.config.master = deployed_spec
+            runtime.persist_config()
+            emit(f"Active model -> `{deployed_spec.display_label}`")
         return SlashCommandResult()
 
     # `/model` (with `/backend` kept as a convenient alias to the exact same model/harness picker)
@@ -447,7 +588,6 @@ async def dispatch_slash_command(
 
         bare_src = _match_bare_source_token(args[0])
         if bare_src is not None and is_real_tty():
-            # e.g. `/model harness::codex` on a TTY opens Stage 2 model list for codex!
             await run_interactive_model_picker(
                 runtime, emit=emit, initial_source=bare_src
             )
@@ -463,7 +603,7 @@ async def dispatch_slash_command(
         emit(f"Active model -> `{new_spec.display_label}`")
         return SlashCommandResult()
 
-    if cmd == "/thinking":
+    if cmd in {"/reasoning", "/thinking"}:
         if not args:
             items = [
                 ChoiceItem(
@@ -475,9 +615,9 @@ async def dispatch_slash_command(
                 for lvl in SUPPORTED_REASONING_LEVELS
             ]
             picked = interactive_select(
-                "Select Reasoning Effort",
+                "Reasoning Level (/reasoning)",
                 items,
-                subtitle=f"Model: {runtime.config.master.display_label}",
+                subtitle=runtime.config.master.display_label,
             )
             if picked in SUPPORTED_REASONING_LEVELS:
                 runtime.config.reasoning_effort = picked
@@ -600,29 +740,29 @@ async def dispatch_slash_command(
             peer_actions = [
                 ChoiceItem(
                     value="toggle",
-                    label="Select / toggle active peer agents (multi-select)",
-                    detail=f"Current peers: {cur_peers_str}",
+                    label="Toggle active peers",
+                    detail=cur_peers_str,
                 ),
                 ChoiceItem(
                     value="add_exact",
-                    label="+ Add peer with specific model (Provider/Harness -> Model)...",
-                    detail="Pick exact model inside any API or harness::codex/claude/agy",
+                    label="+ Add specific peer model...",
+                    detail="Pick provider/harness -> model",
                 ),
                 ChoiceItem(
                     value="auto",
-                    label="Auto-enable all detected secondary agents",
-                    detail="Automatically select installed CLI harnesses & configured APIs",
+                    label="Auto-pick 1 complementary peer",
+                    detail="From installed harnesses & APIs",
                 ),
                 ChoiceItem(
                     value="clear",
-                    label="Clear all peers",
-                    detail="Turn off concurrent peer models",
+                    label="Clear peers",
+                    detail="Disable peer calls",
                 ),
             ]
             action = interactive_select(
-                "Multi-Agent Peer Council Manager (/peers)",
+                "Peers (/peers)",
                 peer_actions,
-                subtitle=f"Master: {runtime.config.master.display_label} • Collab mode: {runtime.config.collab_mode}",
+                subtitle=f"Master: {runtime.config.master.display_label} • Mode: {runtime.config.collab_mode}",
             )
             if action == "toggle":
                 _run_quick_peer_multi_toggle(runtime, emit=emit)
@@ -648,15 +788,12 @@ async def dispatch_slash_command(
                     for s, _r in discover_available_models(auth_path=runtime.auth_path)
                 ]
                 peers = [
-                    s
-                    for s in avail
-                    if s.provider != runtime.config.master.provider
-                    and not (s.backend == "harness" and s.provider == "opencode")
-                ]
+                    s for s in avail if s.provider != runtime.config.master.provider
+                ][:1]
                 runtime.config.peers = peers
                 runtime.persist_config()
                 if peers:
-                    emit("Active peers -> " + ", ".join(p.display_label for p in peers))
+                    emit("Active peer -> " + ", ".join(p.display_label for p in peers))
                 else:
                     emit("No additional ready providers or CLI harnesses detected.")
             elif action == "clear":
@@ -741,12 +878,16 @@ async def dispatch_slash_command(
             avail = [
                 s for s, _r in discover_available_models(auth_path=runtime.auth_path)
             ]
-            peers = [s for s in avail if s.spec_id != runtime.config.master.spec_id]
+            candidates = [
+                s for s in avail if s.provider != runtime.config.master.provider
+            ]
+            want_all = len(args) >= 2 and args[1].strip().lower() == "all"
+            peers = candidates if want_all else candidates[:1]
             runtime.config.peers = peers
             runtime.persist_config()
             if peers:
                 emit(
-                    "Auto-configured concurrent peers: "
+                    "Auto-configured peer(s): "
                     + ", ".join(p.display_label for p in peers)
                 )
             else:
@@ -787,13 +928,22 @@ async def dispatch_slash_command(
         emit(f"Collaboration mode -> `{mode}`")
         return SlashCommandResult()
 
-    if cmd == "/council":
+    if cmd in {"/council", "/coexplore"}:
+        is_coexplore_cmd = cmd == "/coexplore"
         if not arg_rest:
-            emit("Usage: `/council [--debate | --audit] <scientific question>`")
+            if is_coexplore_cmd:
+                emit(
+                    "Usage: `/coexplore [--debate] <scientific research goal or problem>`"
+                )
+            else:
+                emit(
+                    "Usage: `/council [--coexplore | --audit | --debate] [--no-synth] <scientific question>`"
+                )
             return SlashCommandResult()
 
         debate = False
-        council_mode = "consult"
+        no_synth = False
+        council_mode = "coexplore" if is_coexplore_cmd else "consult"
         q_tokens = list(args)
         while q_tokens and q_tokens[0].startswith("--"):
             flag = q_tokens.pop(0)
@@ -801,6 +951,10 @@ async def dispatch_slash_command(
                 debate = True
             elif flag == "--audit":
                 council_mode = "audit"
+            elif flag == "--coexplore":
+                council_mode = "coexplore"
+            elif flag in {"--no-synth", "--raw"}:
+                no_synth = True
         question = " ".join(q_tokens).strip()
         if not question:
             emit("Error: Question cannot be empty.")
@@ -812,7 +966,7 @@ async def dispatch_slash_command(
                 _run_quick_peer_multi_toggle(
                     runtime,
                     emit=emit,
-                    title="No Peers Active Yet — Select Peer Agents for /council",
+                    title=f"No Peers Active Yet — Select Peer Agents for {cmd}",
                 )
                 peers = list(runtime.config.peers)
             if not peers:
@@ -842,13 +996,41 @@ async def dispatch_slash_command(
         report = format_peer_outcomes_markdown(outcomes, mode=council_mode)
         emit(report)
 
-        synthesis_prompt = (
-            f"The user asked the multi-provider scientific council:\n{question}\n\n"
-            f"{report}\n\n"
-            "Synthesize these independent provider findings for the user: highlight "
-            "high-confidence consensus, resolve disagreements using physical conservation laws / "
-            "falsifiability (not majority vote), and propose concrete next steps."
-        )
+        if no_synth and not is_coexplore_cmd:
+            runtime.session.append_message(
+                ChatMessage(
+                    role="user",
+                    text=(
+                        f"[Multi-Provider Peer Council Report (`mode={council_mode}`) for: {question}]\n\n"
+                        f"{report}"
+                    ),
+                )
+            )
+            return SlashCommandResult(handled=True, followup_master_prompt=None)
+
+        if is_coexplore_cmd:
+            synthesis_prompt = (
+                f"Execute our 3-stage Collaborative Scientific Co-Exploration workflow for:\n{question}\n\n"
+                f"{report}\n\n"
+                "NOTE: Stage 1 peer co-exploration is ALREADY complete in the Multi-Provider Peer Report above. "
+                "Do NOT invoke `fermilink-peer` or `peer_agents` in `coexplore`/`consult` mode again before "
+                "implementing; proceed directly through:\n"
+                "1) **Co-Derive & Synthesize:** Combine the strongest complementary mathematical derivations, "
+                "conservation laws, and numerical/algorithmic structures from the peer insights above with your own "
+                "first-principles analysis (resolving any tensions via dimensional analysis & exact invariants).\n"
+                "2) **Implement & Execute:** Write clean, reproducible code/derivations and execute the calculation or "
+                "simulation immediately (recording key parameters/results in `projects/memory.md` if present).\n"
+                "3) **Verify Invariants:** Run quantitative conservation, boundary/limiting-regime, resource-budget, "
+                "and schema checks on your generated deliverables before concluding."
+            )
+        else:
+            synthesis_prompt = (
+                f"The user asked the multi-provider scientific council:\n{question}\n\n"
+                f"{report}\n\n"
+                "Synthesize these independent provider findings concisely (<= 250 words; do NOT modify files or run "
+                "parameter sweeps during this synthesis): highlight high-confidence consensus, resolve disagreements "
+                "using physical conservation laws / falsifiability (not majority vote), and propose concrete next steps."
+            )
         return SlashCommandResult(
             handled=True,
             followup_master_prompt=synthesis_prompt,
@@ -919,30 +1101,29 @@ async def dispatch_slash_command(
             top_actions = [
                 ChoiceItem(
                     value="select",
-                    label=f"Select / toggle packages from catalog ({len(catalog)} packages)",
-                    detail=f"Currently active: {active_label}",
+                    label=f"Select packages ({len(catalog)})",
+                    detail=active_label,
                 ),
                 ChoiceItem(
                     value="off",
-                    label="Turn OFF package selection (pkg: off)",
-                    detail="Inject zero <active_packages> or <skills> XML into prompt",
+                    label="Turn off (pkg: off)",
+                    detail="Minimal prompt",
                     current=(not active_set),
                 ),
                 ChoiceItem(
                     value="add",
-                    label="+ Add & auto-search a new scientific package...",
-                    detail="Automatically finds official GitHub/GitLab & docs links",
+                    label="+ Add package...",
+                    detail="Auto-discover repo & docs",
                 ),
                 ChoiceItem(
                     value="info",
-                    label="Inspect active /pkg reasoning context",
-                    detail="View exact official links & local runtime XML seen by the LLM",
+                    label="Inspect active XML",
+                    detail="View injected runtime context",
                 ),
             ]
             action = interactive_select(
-                "Scientific Package Manager (/pkg)",
+                "Packages (/pkg)",
                 top_actions,
-                subtitle="Grounds agent reasoning in official repos/docs, or turn OFF for pure minimal prompt",
             )
             if action is None:
                 return SlashCommandResult()
