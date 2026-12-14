@@ -49,14 +49,14 @@ jobs:
 
       - name: Generate API stubs
         run: |
-          sphinx-apidoc -o docs/source/api src/fermilink -f -e -M
+          FERMILINK_ROUTER_ONLY_IMPORT=1 sphinx-apidoc -f -e -M --remove-old -o docs/source/api src/fermilink src/fermilink/web/app.py src/fermilink/web/storage_helpers.py
 
       - name: Clean previous doc build
         run: rm -rf docs/build
 
       - name: Build HTML
         run: |
-          sphinx-build -b html -d docs/build/doctrees docs/source docs/build/html
+          FERMILINK_ROUTER_ONLY_IMPORT=1 sphinx-build -b html -d docs/build/doctrees docs/source docs/build/html
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v4
