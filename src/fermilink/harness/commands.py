@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 from dataclasses import dataclass
+import difflib
 from datetime import datetime, timezone
 import getpass
 import hashlib
@@ -40,6 +41,7 @@ from fermilink.harness.local_llm import (
     probe_local_llm_environment,
     stop_managed_local_llm,
 )
+from fermilink.harness.backends import BackendError
 from fermilink.harness.loop import HarnessRuntime
 from fermilink.harness.packages_catalog import (
     auto_discover_scientific_package,
@@ -49,7 +51,6 @@ from fermilink.harness.packages_catalog import (
     save_custom_package,
 )
 from fermilink.harness.prompt import (
-    detect_stateful_experiment_signals,
     normalize_hpc_profile_dict,
     parse_hpc_profile_file,
     parse_inline_hpc_spec,
@@ -62,6 +63,7 @@ from fermilink.harness.tools import (
     run_peer_council,
 )
 from fermilink.harness.tools.job_wait import (
+    SLURM_FINAL_STATES,
     pid_is_alive,
     query_slurm_job_state,
     slurm_wait_tools_available,
@@ -173,53 +175,69 @@ _AUDIT_SKIP_DIRS = {
     ".venv",
     ".lake",
 }
-_VERDICT_TOKEN_RE = re.compile(r"\bVERDICT\s*:\s*(PASS|WARN|BLOCK)\b", re.IGNORECASE)
-_REFERENCE_ASSET_PATTERNS: tuple[str, ...] = (
-    "reference",
-    "oracle",
-    "ground_truth",
-    "immutable",
-    "readonly",
-    "test_",
-    "_test.",
-    "benchmark",
-    "instrument",
-    "calibration",
-    "counterfactual",
-    "dataset",
-    "task.md",
-    "prompt.md",
-    "readme.md",
+_VERDICT_TOKEN_RE = re.compile(
+    r"\bVERDICT\b\s*[:\-–—=]?\s*(PASS|WARN|BLOCK)\b", re.IGNORECASE
 )
-_BUDGETED_CALL_TOKENS: tuple[str, ...] = (
-    "eval_real",
-    "oracle",
-    "force",
-    "grad",
-    "measure",
-    "acquire",
-    "potential",
-    "evaluate",
+_VERDICT_NEGATION_RE = re.compile(
+    r"\b(?:cannot|can't|can not|not|unable|withhold|refuse|no)\b[^.\n]{0,30}$", re.IGNORECASE
 )
+_VERDICT_SEVERITY = {"PASS": 0, "WARN": 1, "BLOCK": 2}
+_SNAPSHOT_MAX_DEPTH = 6
+_SNAPSHOT_MAX_FILES = 20_000
+_SNAPSHOT_HASH_MAX_BYTES = 262_144
+_READ_ONLY_STAMP_PREFIX = "ro|"
 
 WorkspaceStampValue = int | tuple[int, str]
 
 
 def _extract_stamp_mtime_and_sha(val: WorkspaceStampValue) -> tuple[int, str]:
+    """Return `(mtime_ns, content_tag)`; the tag is a sha256 or `size:<bytes>` for large files."""
     if isinstance(val, tuple) and len(val) == 2:
-        return int(val[0]), str(val[1])
+        tag = str(val[1])
+        if tag.startswith(_READ_ONLY_STAMP_PREFIX):
+            tag = tag[len(_READ_ONLY_STAMP_PREFIX) :]
+        return int(val[0]), tag
     return int(val), ""
 
 
+def _stamp_was_read_only(val: WorkspaceStampValue) -> bool:
+    return (
+        isinstance(val, tuple)
+        and len(val) == 2
+        and str(val[1]).startswith(_READ_ONLY_STAMP_PREFIX)
+    )
+
+
+def _stamp_file(path: Path, st: os.stat_result) -> tuple[int, str]:
+    """Fingerprint a file: sha256 for small text-like files, size otherwise (no large reads)."""
+    tag = f"size:{st.st_size}"
+    if (
+        st.st_size <= _SNAPSHOT_HASH_MAX_BYTES
+        and path.suffix.lower() in _AUDIT_CODE_PRIORITY_EXTS
+    ):
+        try:
+            tag = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            pass
+    if not os.access(path, os.W_OK):
+        tag = _READ_ONLY_STAMP_PREFIX + tag
+    return st.st_mtime_ns, tag
+
+
 def snapshot_workspace_deliverables(cwd: Path) -> dict[Path, tuple[int, str]]:
-    """Snapshot `(st_mtime_ns, sha256)` of small text/code/reference files in `cwd` before Stage 2."""
+    """Fingerprint the files under `cwd` before a turn so changes can be detected afterwards.
+
+    Every regular file is covered regardless of type or size (large and binary files by size and
+    modification time, small text files by content hash). Files that are read-only for the user
+    are remembered as protected. Hidden tool directories are skipped.
+    """
     snap: dict[Path, tuple[int, str]] = {}
     root = cwd.resolve()
     if not root.is_dir():
         return snap
 
     def _walk(cur: Path, depth: int) -> None:
-        if depth > 3:
+        if depth > _SNAPSHOT_MAX_DEPTH or len(snap) >= _SNAPSHOT_MAX_FILES:
             return
         try:
             entries = list(os.scandir(cur))
@@ -232,18 +250,47 @@ def snapshot_workspace_deliverables(cwd: Path) -> dict[Path, tuple[int, str]]:
                 if entry.is_dir(follow_symlinks=False):
                     _walk(Path(entry.path), depth + 1)
                 elif entry.is_file(follow_symlinks=False):
+                    if len(snap) >= _SNAPSHOT_MAX_FILES:
+                        return
                     p = Path(entry.path)
-                    if p.suffix.lower() not in _AUDIT_CODE_PRIORITY_EXTS:
-                        continue
-                    st = entry.stat(follow_symlinks=False)
-                    if st.st_size <= 262_144:
-                        digest = hashlib.sha256(p.read_bytes()).hexdigest()
-                        snap[p.resolve()] = (st.st_mtime_ns, digest)
+                    snap[p.resolve()] = _stamp_file(p, entry.stat(follow_symlinks=False))
             except OSError:
                 continue
 
     _walk(root, 0)
     return snap
+
+
+def _stamp_changed(before: WorkspaceStampValue, after: tuple[int, str]) -> bool:
+    prev_ns, prev_tag = _extract_stamp_mtime_and_sha(before)
+    cur_ns, cur_tag = _extract_stamp_mtime_and_sha(after)
+    if prev_tag and cur_tag and not prev_tag.startswith("size:") and not cur_tag.startswith("size:"):
+        return prev_tag != cur_tag
+    if prev_tag.startswith("size:") or cur_tag.startswith("size:"):
+        return prev_tag != cur_tag or cur_ns != prev_ns
+    return cur_ns > prev_ns
+
+
+def collect_workspace_changes(
+    cwd: Path,
+    before: dict[Path, WorkspaceStampValue],
+) -> tuple[list[str], list[str], list[str]]:
+    """Return `(created, modified, deleted)` relative paths since the `before` snapshot."""
+    after = snapshot_workspace_deliverables(cwd)
+    root = cwd.resolve()
+
+    def _rel(path: Path) -> str:
+        try:
+            return path.relative_to(root).as_posix()
+        except ValueError:
+            return str(path)
+
+    created = sorted(_rel(p) for p in after if p not in before)
+    modified = sorted(
+        _rel(p) for p, stamp in after.items() if p in before and _stamp_changed(before[p], stamp)
+    )
+    deleted = sorted(_rel(p) for p in before if p not in after and not p.exists())
+    return created, modified, deleted
 
 
 def collect_modified_deliverables(
@@ -252,100 +299,31 @@ def collect_modified_deliverables(
     *,
     max_files: int = 4,
 ) -> list[str]:
-    """Return up to `max_files` newly created or modified workspace deliverables for Stage-3 Peer Audit."""
+    """Return up to `max_files` new or modified text/code files, most relevant first, for peer review."""
     after = snapshot_workspace_deliverables(cwd)
     root = cwd.resolve()
     changed: list[tuple[int, int, str]] = []
-    for path, (mtime_ns, sha_after) in after.items():
+    for path, stamp in after.items():
+        if path.suffix.lower() not in _AUDIT_CODE_PRIORITY_EXTS:
+            continue
         prev_entry = before.get(path)
-        if prev_entry is not None:
-            prev_ns, prev_sha = _extract_stamp_mtime_and_sha(prev_entry)
-            if prev_sha and sha_after == prev_sha:
-                continue
-            if not prev_sha and mtime_ns <= prev_ns:
-                continue
+        if prev_entry is not None and not _stamp_changed(prev_entry, stamp):
+            continue
         try:
             rel = path.relative_to(root).as_posix()
         except ValueError:
             rel = str(path)
         prio = _AUDIT_CODE_PRIORITY_EXTS.get(path.suffix.lower(), 5)
-        changed.append((prio, -mtime_ns, rel))
+        changed.append((prio, -stamp[0], rel))
     changed.sort()
     return [rel for _prio, _neg_mt, rel in changed[:max_files]]
 
 
-def _extract_budgeted_calls(nodes: list[ast.stmt], *, include_if_branches: bool) -> set[str]:
-    found: set[str] = set()
-
-    def _visit_node(node: ast.AST) -> None:
-        if not include_if_branches and isinstance(node, ast.If):
-            return
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            return
-        if isinstance(node, ast.Call):
-            fn_name = ""
-            if isinstance(node.func, ast.Name):
-                fn_name = node.func.id
-            elif isinstance(node.func, ast.Attribute):
-                fn_name = node.func.attr
-            low_fn = fn_name.lower()
-            if low_fn and any(tok in low_fn for tok in _BUDGETED_CALL_TOKENS):
-                found.add(fn_name)
-        for child in ast.iter_child_nodes(node):
-            _visit_node(child)
-
-    for stmt in nodes:
-        _visit_node(stmt)
-    return found
-
-
-def _detect_uncached_loop_oracle_calls(tree: ast.AST) -> list[str]:
-    """Detect `N+1` oracle/force/shot budget pattern (`eval_real` before `for` loop AND unguarded inside loop)."""
-    warnings: list[str] = []
-
-    def _scan_block(stmts: list[ast.stmt]) -> None:
-        pre_calls: set[str] = set()
-        for stmt in stmts:
-            if isinstance(stmt, ast.For):
-                unguarded_loop_calls = _extract_budgeted_calls(
-                    stmt.body, include_if_branches=False
-                )
-                overlap = sorted(pre_calls & unguarded_loop_calls)
-                for fn in overlap:
-                    warnings.append(
-                        f"`{fn}(...)` is called before `for` loop (line {stmt.lineno}) "
-                        "AND unconditionally inside every iteration (N+1 total calls for N steps — "
-                        "verify exact oracle/force/shot budget or guard the final/initial evaluation)"
-                    )
-                _scan_block(stmt.body)
-            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _scan_block(stmt.body)
-            elif isinstance(stmt, ast.ClassDef):
-                for item in stmt.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        _scan_block(item.body)
-            else:
-                pre_calls |= _extract_budgeted_calls([stmt], include_if_branches=True)
-
-    if isinstance(tree, ast.Module):
-        _scan_block(tree.body)
-    return warnings
-
-
 def _find_non_finite_json_paths(obj: Any, path: str = "$") -> list[str]:
+    """Locate NaN/Infinity numbers in parsed JSON (strings are left alone)."""
     bad: list[str] = []
     if isinstance(obj, float) and not math.isfinite(obj):
         return [f"{path}={obj}"]
-    if isinstance(obj, str) and obj.strip().lower() in {
-        "nan",
-        "inf",
-        "+inf",
-        "-inf",
-        "infinity",
-        "+infinity",
-        "-infinity",
-    }:
-        return [f"{path}={obj!r}"]
     if isinstance(obj, dict):
         for k, v in obj.items():
             bad.extend(_find_non_finite_json_paths(v, f"{path}.{k}"))
@@ -359,12 +337,25 @@ def _find_non_finite_json_paths(obj: Any, path: str = "$") -> list[str]:
     return bad[:6]
 
 
+def _summarize_paths(paths: list[str], *, limit: int = 8) -> str:
+    shown = ", ".join(f"`{p}`" for p in paths[:limit])
+    extra = len(paths) - limit
+    return f"{shown} (+{extra} more)" if extra > 0 else shown
+
+
 def run_deterministic_deliverable_preflight(
     cwd: Path,
     pre_snapshot: dict[Path, WorkspaceStampValue],
     changed_files: list[str] | None = None,
 ) -> tuple[list[str], bool]:
-    """Run zero-token deterministic AST, JSON-finiteness, and reference-asset integrity checks (<5ms).
+    """Check the files a turn touched, without a model call.
+
+    Critical findings (these trigger a fix-up turn):
+      - a file that was read-only before the turn was modified or deleted;
+      - a new or modified Python file does not parse.
+    Warnings and notes (reported to the reviewer and the user, never critical on their own):
+      - other pre-existing files that were deleted or modified;
+      - a new or modified `.json` file that is not valid JSON or contains NaN/Infinity.
 
     Returns `(findings, has_critical_defect)`.
     """
@@ -372,76 +363,64 @@ def run_deterministic_deliverable_preflight(
     findings: list[str] = []
     has_critical = False
 
-    # 1. Check pre-existing reference/input files for deletion or unauthorized tampering
-    for pre_path, pre_val in pre_snapshot.items():
-        _prev_ns, prev_sha = _extract_stamp_mtime_and_sha(pre_val)
-        try:
-            rel = pre_path.relative_to(root).as_posix()
-        except ValueError:
-            rel = str(pre_path)
-        low_rel = rel.lower()
-        is_ref_asset = any(pat in low_rel for pat in _REFERENCE_ASSET_PATTERNS) or (
-            pre_path.exists() and not os.access(pre_path, os.W_OK)
+    created, modified, deleted = collect_workspace_changes(root, pre_snapshot)
+
+    def _was_protected(rel: str) -> bool:
+        stamp = pre_snapshot.get((root / rel).resolve())
+        return stamp is not None and _stamp_was_read_only(stamp)
+
+    protected_hit = [rel for rel in [*modified, *deleted] if _was_protected(rel)]
+    for rel in protected_hit:
+        has_critical = True
+        action = "deleted" if rel in deleted else "modified"
+        findings.append(
+            f"[CRITICAL:PROTECTED_FILE_CHANGED] Read-only file `{rel}` was {action} "
+            "(restore it; write results to new files instead)."
         )
-        if not pre_path.exists():
-            has_critical = True
-            findings.append(
-                f"[CRITICAL:DELETED_PREEXISTING_FILE] Pre-existing workspace file `{rel}` was deleted during Stage 2."
-            )
-            continue
-        if prev_sha and is_ref_asset:
-            try:
-                cur_sha = hashlib.sha256(pre_path.read_bytes()).hexdigest()
-            except OSError:
-                cur_sha = prev_sha
-            if cur_sha != prev_sha:
-                has_critical = True
-                findings.append(
-                    f"[CRITICAL:MODIFIED_REFERENCE_ASSET] Pre-existing reference/input asset `{rel}` was modified "
-                    "(restore original input asset and write only designated deliverable files)."
-                )
+    other_deleted = [rel for rel in deleted if rel not in protected_hit]
+    if other_deleted:
+        findings.append(
+            f"[WARN:DELETED_FILES] Pre-existing file(s) deleted this turn: {_summarize_paths(other_deleted)}."
+        )
+    other_modified = [rel for rel in modified if rel not in protected_hit]
+    if other_modified:
+        findings.append(
+            f"[NOTE:MODIFIED_FILES] Pre-existing file(s) modified this turn: {_summarize_paths(other_modified)}."
+        )
 
     target_rels = (
-        list(changed_files)
-        if changed_files is not None
-        else collect_modified_deliverables(root, pre_snapshot, max_files=8)
+        list(changed_files) if changed_files is not None else sorted({*created, *modified})
     )
-    for rel in target_rels:
+    for rel in target_rels[:400]:
         fpath = (root / rel).resolve()
         if not fpath.is_file():
             continue
         suffix = fpath.suffix.lower()
+        if suffix not in {".py", ".json"}:
+            continue
         try:
             raw_txt = fpath.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
 
-        # 2. Python AST syntax + N+1 uncached loop oracle/force call-budget check
         if suffix == ".py":
             try:
-                parsed_ast = ast.parse(raw_txt, filename=rel)
+                ast.parse(raw_txt, filename=rel)
             except SyntaxError as exc:
                 has_critical = True
                 findings.append(
                     f"[CRITICAL:PYTHON_SYNTAX_ERROR] `{rel}` line {exc.lineno or '?'}: {exc.msg}"
                 )
-                continue
-            for budget_warn in _detect_uncached_loop_oracle_calls(parsed_ast):
-                findings.append(f"[WARN:OFF_BY_ONE_BUDGET_RISK] `{rel}`: {budget_warn}")
-
-        # 3. JSON parse validity + recursive NaN / Infinity rejection
-        elif suffix == ".json":
+        else:
             try:
                 parsed_json = json.loads(raw_txt)
             except json.JSONDecodeError as exc:
-                has_critical = True
-                findings.append(f"[CRITICAL:INVALID_JSON] `{rel}`: {exc}")
+                findings.append(f"[WARN:INVALID_JSON] `{rel}` does not parse as JSON: {exc}")
                 continue
             non_finite = _find_non_finite_json_paths(parsed_json)
             if non_finite:
-                has_critical = True
                 findings.append(
-                    f"[CRITICAL:NON_FINITE_JSON] `{rel}` contains non-finite NaN/Infinity values: {', '.join(non_finite)}"
+                    f"[WARN:NON_FINITE_JSON] `{rel}` contains NaN/Infinity values: {', '.join(non_finite)}"
                 )
 
     return findings, has_critical
@@ -452,14 +431,11 @@ def resolve_sandwich_stage2_target(
 ) -> tuple[ModelSpec | None, str | None]:
     """Return `(model_override, effort_override)` for Stage-2 implementation when `sandwich` routing is active.
 
-    Preserves full frontier Master reasoning on stateful/irreversible instrument workspaces.
     """
     is_sandwich = (
         runtime.config.collab_mode == "sandwich" or runtime.config.worker is not None
     )
     if not is_sandwich:
-        return None, None
-    if detect_stateful_experiment_signals(runtime.cwd):
         return None, None
 
     cur_eff = runtime.config.reasoning_effort
@@ -475,40 +451,51 @@ def resolve_sandwich_stage2_target(
     return None, step_down_map.get(cur_eff, cur_eff)
 
 
-def peer_audit_requires_remediation(outcomes: list[PeerRunOutcome]) -> bool:
-    """Return True when Stage-3 peer audit flags `WARN` or `BLOCK` (or actionable defects without `PASS`)."""
-    valid_texts = [
+def extract_peer_verdict(text: str) -> str | None:
+    """Return `PASS`, `WARN`, or `BLOCK` from a reviewer's reply, or None when it gives no verdict.
+
+    Markdown emphasis is ignored. When a reply states more than one verdict, the most severe
+    one wins, so a per-file PASS cannot hide an overall BLOCK. A verdict that is only mentioned
+    in a negation ("cannot give VERDICT: PASS") does not count.
+    """
+    cleaned = re.sub(r"[*_`#>]", "", text or "")
+    found: list[str] = []
+    for m in _VERDICT_TOKEN_RE.finditer(cleaned):
+        if _VERDICT_NEGATION_RE.search(cleaned[max(0, m.start() - 40) : m.start()]):
+            continue
+        found.append(m.group(1).upper())
+    if not found:
+        return None
+    return max(found, key=lambda v: _VERDICT_SEVERITY[v])
+
+
+def classify_peer_audit(outcomes: list[PeerRunOutcome]) -> tuple[str, int, int]:
+    """Summarize a peer audit as `(overall, n_reviews, n_peers)`.
+
+    `overall` is one of:
+      - `"remediate"`: a reviewer said WARN or BLOCK, or the only reviews gave no clear verdict;
+      - `"pass"`: at least one reviewer said PASS and none said WARN or BLOCK;
+      - `"inconclusive"`: no reviewer produced a review (errors, timeouts, empty replies).
+    """
+    n_peers = len(outcomes)
+    reviews = [
         o.text.strip()
         for o in outcomes
         if not o.error and isinstance(o.text, str) and o.text.strip()
     ]
-    if not valid_texts:
-        return False
+    if not reviews:
+        return "inconclusive", 0, n_peers
+    verdicts = [extract_peer_verdict(txt) for txt in reviews]
+    if any(v in {"WARN", "BLOCK"} for v in verdicts):
+        return "remediate", len(reviews), n_peers
+    if any(v == "PASS" for v in verdicts):
+        return "pass", len(reviews), n_peers
+    return "remediate", len(reviews), n_peers
 
-    saw_pass = False
-    for txt in valid_texts:
-        match = _VERDICT_TOKEN_RE.search(txt)
-        if match:
-            verdict = match.group(1).upper()
-            if verdict in {"WARN", "BLOCK"}:
-                return True
-            if verdict == "PASS":
-                saw_pass = True
-        else:
-            low = txt.lower()
-            if any(
-                kw in low
-                for kw in (
-                    "off-by-one",
-                    "budget exceeded",
-                    "unit mismatch",
-                    "sign error",
-                    "missing key",
-                    "modified immutable",
-                )
-            ):
-                return True
-    return not saw_pass
+
+def peer_audit_requires_remediation(outcomes: list[PeerRunOutcome]) -> bool:
+    """Return True when the peer audit calls for a fix-up turn (see `classify_peer_audit`)."""
+    return classify_peer_audit(outcomes)[0] == "remediate"
 
 
 async def run_coexplore_post_audit(
@@ -560,10 +547,10 @@ async def run_coexplore_post_audit(
         f"Stage-3 Post-Execution Scientific & Invariant Audit for goal:\n{question}\n\n"
         f"{files_clause}{preflight_prompt_section}"
         "Audit the actual code and generated output files for:\n"
-        "1) Governing equation, unit, sign, symmetry, or conservation-law errors;\n"
-        "2) Off-by-one oracle/force/instrument call-budget overflows (e.g. uncached t=0 evaluation N_steps+1 vs N_steps) or sample-damage thresholds;\n"
-        "3) Out-of-distribution (OOD) / counterfactual / phase-boundary regimes and solver convergence guards;\n"
-        "4) Required scientific package imports, exact output schema keys, and untouched read-only input assets."
+        "1) Errors in governing equations, units, signs, symmetries, or conservation laws;\n"
+        "2) Numerical soundness: convergence, resolution, time-step and tolerance choices, boundary and initial conditions, and off-by-one loop or indexing errors;\n"
+        "3) Whether the results support the stated conclusions, including limiting cases and sanity checks;\n"
+        "4) Whether the work matches what was asked and leaves input or reference data unaltered."
     )
 
     animator = FermiCartoonAnimator(enabled=runtime.config.animations)
@@ -589,27 +576,45 @@ async def run_coexplore_post_audit(
     report = f"{preflight_block}\n\n{peer_report}".strip() if preflight_block else peer_report
     emit(f"\n[Stage 3 — Post-Execution Cross-Family Audit]\n{report}")
 
-    if not has_critical_preflight and not peer_audit_requires_remediation(outcomes):
+    overall, n_reviews, n_peers = classify_peer_audit(outcomes)
+
+    def _note_in_memory(line: str) -> None:
         mem_p = runtime.memory_path
-        if mem_p is not None and mem_p.is_file():
-            try:
-                stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                with mem_p.open("a", encoding="utf-8") as fh:
-                    fh.write(
-                        f"\n- {stamp}: Stage-3 cross-family peer audit VERDICT: PASS ({', '.join(changed_files) or 'workspace'}).\n"
-                    )
-            except OSError:
-                pass
+        if mem_p is None or not mem_p.is_file():
+            return
+        try:
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            with mem_p.open("a", encoding="utf-8") as fh:
+                fh.write(f"\n- {stamp}: {line}\n")
+        except OSError:
+            pass
+
+    scope = ", ".join(changed_files) or "workspace"
+    if not has_critical_preflight and overall == "pass":
+        _note_in_memory(
+            f"Stage-3 peer audit VERDICT: PASS ({n_reviews} of {n_peers} reviewer(s) responded; {scope})."
+        )
+        return None
+
+    if not has_critical_preflight and overall == "inconclusive":
+        # No reviewer answered: this is not a pass, and there is nothing to act on.
+        emit(
+            f"\n[Stage 3 — Audit incomplete] None of the {n_peers} reviewer(s) returned a review "
+            "(errors, timeouts, or empty replies). The result has NOT been independently checked; "
+            "run `/council --audit <question>` to retry."
+        )
+        _note_in_memory(
+            f"Stage-3 peer audit INCOMPLETE: 0 of {n_peers} reviewer(s) responded ({scope}); result not independently checked."
+        )
         return None
 
     return (
         "[Stage 3b — Post-Execution Peer Audit Remediation]\n"
-        f"Independent cross-family peer audit flagged actionable findings on our deliverables for:\n{question}\n\n"
+        f"The independent review raised points about our results for:\n{question}\n\n"
         f"{report}\n\n"
-        "Evaluate each finding strictly against physical conservation laws, exact call/shot budgets, "
-        "OOD/counterfactual specifications, and required output schemas (ignore any false positive that "
-        "contradicts verified invariants). Apply minimal surgical fixes, re-execute to regenerate and "
-        "verify all required deliverables, and concisely report the verified final state."
+        "Judge each point on its merits against the governing equations, conservation laws, and the "
+        "stated task, and set aside any that is a false positive. Apply minimal fixes, re-run to "
+        "regenerate and verify the affected results, and concisely report the verified final state."
     )
 
 
@@ -1011,6 +1016,13 @@ async def dispatch_slash_command(
                 rem_args = [picked_act]
                 sub = picked_act
 
+        if sub in {"help", "-h", "--help", "?"}:
+            emit(
+                "Usage: `/local` (menu), `/local auto [model]`, `/local plan [model]`, "
+                "`/local status`, `/local stop`."
+            )
+            return SlashCommandResult()
+
         if sub == "status":
             st = get_managed_local_llm_status()
             env = probe_local_llm_environment(runtime.cwd)
@@ -1135,6 +1147,9 @@ async def dispatch_slash_command(
             runtime.config.animations = not runtime.config.animations
         else:
             val = args[0].strip().lower()
+            if val not in {"on", "true", "1", "yes", "off", "false", "0", "no"}:
+                emit("Usage: `/anim` (toggle), `/anim on`, or `/anim off`")
+                return SlashCommandResult()
             runtime.config.animations = val in {"on", "true", "1", "yes"}
         runtime.persist_config()
         state_str = "enabled" if runtime.config.animations else "disabled"
@@ -1212,6 +1227,12 @@ async def dispatch_slash_command(
             return SlashCommandResult()
 
         prov = args[0].strip().lower()
+        if prov not in PROVIDER_DISPLAY_NAMES:
+            emit(
+                f"Error: unknown provider `{prov}`. Nothing was saved. "
+                f"Providers: {', '.join(PROVIDER_DISPLAY_NAMES)}."
+            )
+            return SlashCommandResult()
         key_arg = "" if args[1].strip().lower() == "clear" else args[1].strip()
         url_arg = args[2].strip() if len(args) >= 3 else None
         mod_arg = args[3].strip() if len(args) >= 4 else None
@@ -1472,12 +1493,17 @@ async def dispatch_slash_command(
         return SlashCommandResult()
 
     if cmd == "/budget":
+        budget_scope_note = (
+            "With an agent CLI, the run is asked to wrap up at 75% and stopped at the limit. "
+            "With API and local models, the limit is checked between steps, so a command that "
+            "is already running is not cut off."
+        )
         if not args:
             cur_b = runtime.config.turn_budget_sec
             if cur_b > 0:
                 emit(
                     f"Active per-turn wall-clock budget: `{cur_b}s` "
-                    f"(75% deliverable wrap-up checkpoint at `{int(cur_b * 0.75)}s`)."
+                    f"(wrap-up notice at `{int(cur_b * 0.75)}s`). {budget_scope_note}"
                 )
             else:
                 emit(
@@ -1493,7 +1519,7 @@ async def dispatch_slash_command(
             return SlashCommandResult()
         try:
             sec_val = max(0, int(float(raw_b)))
-        except ValueError:
+        except (ValueError, OverflowError):
             emit("Usage: `/budget <seconds>` or `/budget off`")
             return SlashCommandResult()
         runtime.config.turn_budget_sec = sec_val
@@ -1501,7 +1527,7 @@ async def dispatch_slash_command(
         if sec_val > 0:
             emit(
                 f"Per-turn wall-clock budget -> `{sec_val}s` "
-                f"(75% deliverable wrap-up checkpoint at `{int(sec_val * 0.75)}s`)."
+                f"(wrap-up notice at `{int(sec_val * 0.75)}s`). {budget_scope_note}"
             )
         else:
             emit("Per-turn wall-clock budget turned OFF.")
@@ -1899,27 +1925,61 @@ async def dispatch_slash_command(
                 emit(f"Activated `{added_id}` in agent reasoning environment.")
             return SlashCommandResult()
 
-        if sub in {"off", "none", "clear", "auto"}:
+        if sub in {"off", "none", "clear"}:
             runtime.config.pinned_packages = []
             runtime.persist_config()
             runtime.refresh_resources()
-            emit(
-                "Package selection turned OFF (pkg: off — zero `<active_packages>` or `<skills>` XML in prompt)."
-            )
+            emit("Package selection turned off; the agent gets no package-specific context.")
             return SlashCommandResult()
 
-        # `/pkg <id1> [id2...]`: activate from catalog, auto-discovering any unknown package!
+        pkg_usage = (
+            "Usage: `/pkg` (interactive), `/pkg <id> [id ...]`, `/pkg add <name> [url]`, "
+            "`/pkg remove <id>`, `/pkg list`, `/pkg info [id]`, or `/pkg off`."
+        )
+        if sub in {"help", "-h", "--help", "?", "auto", "on"}:
+            emit(pkg_usage)
+            return SlashCommandResult()
+
+        if sub in {"remove", "rm", "unpin"}:
+            targets = [normalize_pkg_slug(a) for a in args[1:] if normalize_pkg_slug(a)]
+            if not targets:
+                emit("Usage: `/pkg remove <id> [id ...]`")
+                return SlashCommandResult()
+            current = list(runtime.config.pinned_packages)
+            missing = [t for t in targets if t not in current]
+            runtime.config.pinned_packages = [c for c in current if c not in targets]
+            runtime.persist_config()
+            runtime.refresh_resources()
+            kept = ", ".join(runtime.config.pinned_packages) or "off"
+            note = f" (not active: {', '.join(missing)})" if missing else ""
+            emit(f"Active scientific packages -> {kept}{note}")
+            return SlashCommandResult()
+
+        # `/pkg <id1> [id2...]`: activate packages from the catalog. Unknown names are not
+        # registered automatically (a typo would be saved as a new package); use `/pkg add`.
         activated: list[str] = []
+        unknown: list[str] = []
         for raw_tok in args:
             slug = normalize_pkg_slug(raw_tok)
             if not slug:
                 continue
             if slug not in runtime.package_catalog:
-                discovered_id = await _discover_and_save_pkg(raw_tok)
-                if discovered_id:
-                    activated.append(discovered_id)
+                unknown.append(raw_tok)
             else:
                 activated.append(slug)
+        if unknown:
+            hints = []
+            for name in unknown:
+                close = difflib.get_close_matches(
+                    normalize_pkg_slug(name), list(runtime.package_catalog), n=3, cutoff=0.6
+                )
+                suggestion = f" Did you mean: {', '.join(close)}?" if close else ""
+                hints.append(f"`{name}` is not in the package catalog.{suggestion}")
+            emit(
+                "\n".join(hints)
+                + "\nNothing was changed. To register a new package, run `/pkg add <name> [url]`."
+            )
+            return SlashCommandResult()
 
         if activated:
             runtime.config.pinned_packages = activated
@@ -2184,7 +2244,19 @@ async def dispatch_slash_command(
             emit(f"Saved `{prof_name}` to {saved_to}.\n{_format_active_hpc()}")
             return SlashCommandResult()
 
+        hpc_usage = (
+            "Usage: `/hpc` (interactive), `/hpc auto`, `/hpc <partition> [sbatch_flags...]`, "
+            "`/hpc save <name> <partition> [flags...]`, `/hpc use <name>`, `/hpc list`, "
+            "`/hpc rm <name>`, or `/hpc off`."
+        )
+        if sub_hpc in {"help", "-h", "--help", "?"}:
+            emit(hpc_usage)
+            return SlashCommandResult()
+
         saved_profiles = load_saved_hpc_profiles(profiles_path=store_path)
+        if sub_hpc == "use" and len(args) < 2:
+            emit("Usage: `/hpc use <profile_name>` (see `/hpc list`).")
+            return SlashCommandResult()
         if sub_hpc == "use" and len(args) >= 2:
             target_name = args[1].strip()
             if target_name not in saved_profiles:
@@ -2243,7 +2315,9 @@ async def dispatch_slash_command(
                 return SlashCommandResult()
 
         # Inline zero-file configuration: `/hpc auto [--flags]` or `/hpc [set] <partition> [--sbatch-flags...]`
-        parsed_inline = parse_inline_hpc_spec(arg_rest)
+        force_partition = "--force" in args
+        inline_spec = " ".join(tok for tok in arg_rest.split() if tok != "--force")
+        parsed_inline = parse_inline_hpc_spec(inline_spec)
         if parsed_inline is None:
             if sub_hpc == "auto":
                 emit(
@@ -2251,11 +2325,25 @@ async def dispatch_slash_command(
                     "Set explicitly with `/hpc <partition> [--cpus-per-task=4 --time=01:00:00]`."
                 )
             else:
-                emit(
-                    "Usage: `/hpc` (interactive), `/hpc auto`, `/hpc <partition> [sbatch_flags...]`, "
-                    "`/hpc save <name> <partition> [flags...]`, or `/hpc off`."
-                )
+                emit(hpc_usage)
             return SlashCommandResult()
+
+        if sub_hpc != "auto" and not force_partition:
+            # A mistyped word must not silently become the partition the agent submits to.
+            wanted = str(parsed_inline.get("slurm_default_partition") or "").strip()
+            live_names = [p.name for p in probe_slurm_partitions()]
+            if live_names and wanted not in live_names:
+                emit(
+                    f"Error: `{wanted}` is not a partition on this cluster "
+                    f"(available: {', '.join(live_names)}). Nothing was changed. "
+                    f"Add `--force` to set it anyway.\n{hpc_usage}"
+                )
+                return SlashCommandResult()
+            if not live_names and wanted.lower() in {
+                "use", "save", "list", "rm", "remove", "show", "status", "on", "enable", "add", "new", "edit",
+            }:
+                emit(hpc_usage)
+                return SlashCommandResult()
 
         auto_name = str(
             parsed_inline.get("profile_name")
@@ -2274,6 +2362,7 @@ async def dispatch_slash_command(
     if cmd == "/jobs":
         if args and args[0].lower() == "clear":
             runtime.session.tracked_jobs.clear()
+            runtime.session._persist_jobs()
             emit("Cleared tracked jobs from current session.")
             return SlashCommandResult()
 
@@ -2284,20 +2373,33 @@ async def dispatch_slash_command(
 
         slurm_ok = slurm_wait_tools_available()
         lines = ["Tracked Scientific Jobs:"]
+        # A final state recorded by `job_wait` (which may know the exit status) is never
+        # overwritten here; only jobs still marked as active are re-checked.
+        final_pid_states = {"COMPLETED", "FAILED", "EXITED", "NOT_FOUND", "REUSED"}
+        final_slurm_states = set(SLURM_FINAL_STATES) | {"LEFT_QUEUE", "NOT_FOUND"}
+        saw_unverified = False
         for j in jobs:
+            recorded = j.state.strip().upper()
             if j.kind == "pid" and j.job_id.isdigit():
-                alive = pid_is_alive(int(j.job_id))
-                new_state = "RUNNING" if alive else "COMPLETED/EXITED"
-                runtime.session.update_job_state("pid", j.job_id, new_state)
-            elif j.kind == "slurm" and slurm_ok:
+                if recorded not in final_pid_states:
+                    new_state = "RUNNING" if pid_is_alive(int(j.job_id)) else "EXITED"
+                    if new_state != recorded:
+                        runtime.session.update_job_state("pid", j.job_id, new_state)
+            elif j.kind == "slurm" and slurm_ok and recorded not in final_slurm_states:
                 st = query_slurm_job_state(j.job_id)
-                if st != "UNKNOWN":
+                if st != "UNKNOWN" and st != recorded:
                     runtime.session.update_job_state("slurm", j.job_id, st)
             refreshed = runtime.session.tracked_jobs[f"{j.kind}:{j.job_id}"]
+            if refreshed.state.upper() in {"EXITED", "LEFT_QUEUE"}:
+                saw_unverified = True
             log_note = f"  log={refreshed.log_path}" if refreshed.log_path else ""
             lines.append(
                 f"  [{refreshed.kind.upper():<5}] {refreshed.job_id:<14} "
                 f"state={refreshed.state:<16} started={refreshed.started_at[:19]}{log_note}"
+            )
+        if saw_unverified:
+            lines.append(
+                "  EXITED / LEFT_QUEUE: the job has ended but its final status is not known; check its log."
             )
         emit("\n".join(lines))
         return SlashCommandResult()
@@ -2363,40 +2465,40 @@ async def dispatch_slash_command(
             mem_items = [
                 ChoiceItem(
                     value="view_init",
-                    label="📄 View / initialize job memory",
+                    label="View / initialize job memory",
                     detail=str(cur_mem) if cur_mem else "Re-enable & initialize in ~/.fermilink",
                     badge=exists_tag.upper(),
                 ),
                 ChoiceItem(
                     value="note",
-                    label="✎ Append research note...",
+                    label="Append research note...",
                     detail="Log equation, parameter, or run outcome",
                 ),
                 ChoiceItem(
                     value="workspace",
-                    label="📁 Workspace disk-map scope (default)",
+                    label="Workspace scope (default)",
                     detail="~/.fermilink/sessions/<cwd-slug>/memory.md",
                     current=(cur_mem is not None and cur_mode in {"", "auto", "workspace", "default", "init"}),
                 ),
                 ChoiceItem(
                     value="session",
-                    label="🔒 Current job/session isolated scope",
+                    label="Session-only scope",
                     detail=f"~/.fermilink/sessions/<cwd-slug>/memory-{runtime.session.session_id}.md",
                     current=(cur_mode in {"session", "job"}),
                 ),
                 ChoiceItem(
                     value="path",
-                    label="📂 Custom memory file path...",
+                    label="Custom memory file path...",
                     detail="Bind an explicit .md path",
                 ),
                 ChoiceItem(
                     value="clear",
-                    label="🧹 Reset / clear active memory file",
-                    detail="Start fresh for a new calculation",
+                    label="Archive notes and start fresh",
+                    detail="Moves the current notes file to a dated backup",
                 ),
                 ChoiceItem(
                     value="off",
-                    label="⏻ Disable memory prompt injection",
+                    label="Turn research notes off",
                     detail="memory: off",
                     current=(cur_mem is None),
                 ),
@@ -2433,6 +2535,23 @@ async def dispatch_slash_command(
                     arg_rest = f"path {p_in}"
                 else:
                     return SlashCommandResult()
+            elif picked_m == "clear":
+                confirmed = interactive_select(
+                    "Archive the current notes file and start fresh?",
+                    [
+                        ChoiceItem(value="no", label="Cancel", current=True),
+                        ChoiceItem(
+                            value="yes",
+                            label="Archive and start fresh",
+                            detail="The old notes are kept as a dated backup file",
+                        ),
+                    ],
+                )
+                if confirmed != "yes":
+                    emit("Cancelled; research notes unchanged.")
+                    return SlashCommandResult()
+                args = ["clear", "--yes"]
+                arg_rest = "clear --yes"
             else:
                 args = [picked_m]
                 arg_rest = picked_m
@@ -2497,11 +2616,25 @@ async def dispatch_slash_command(
 
         if sub_mem in {"clear", "reset"}:
             target = runtime.memory_path
-            if target is not None and target.is_file():
-                target.unlink()
-                emit(f"Cleared `{target}`.")
-            else:
-                emit("No initialized memory file to clear.")
+            if target is None or not target.is_file():
+                emit("No research notes file to clear.")
+                return SlashCommandResult()
+            if "--yes" not in [a.lower() for a in args[1:]]:
+                emit(
+                    f"`/memory {sub_mem}` would archive `{target}` and start with empty notes. "
+                    f"Nothing was changed. Run `/memory {sub_mem} --yes` to confirm, "
+                    "or `/memory off` to only stop using the notes."
+                )
+                return SlashCommandResult()
+            # Never delete research notes outright: keep the old file as a dated backup.
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup = target.with_name(f"{target.name}.cleared-{stamp}")
+            try:
+                target.rename(backup)
+            except OSError as exc:
+                emit(f"Error: could not archive `{target}`: {exc}")
+                return SlashCommandResult()
+            emit(f"Archived the previous notes to `{backup}`. Research notes are now empty.")
             return SlashCommandResult()
 
         if sub_mem in {"off", "none", "disable"}:
@@ -2510,7 +2643,21 @@ async def dispatch_slash_command(
             emit("Disabled job research memory injection (`memory: off`).")
             return SlashCommandResult()
 
-        # Convenience shorthand: `/memory <freeform note text>` appends directly!
+        if sub_mem in {"on", "enable"}:
+            runtime.config.memory_path = None
+            runtime.persist_config()
+            emit(f"Research notes enabled (`{runtime.memory_path}`). Run `/memory init` to create the file.")
+            return SlashCommandResult()
+
+        # Shorthand: `/memory <a sentence>` appends a note. One or two unrecognized words are
+        # far more likely a mistyped subcommand than a note, so those only print the usage.
+        if len(args) < 3:
+            emit(
+                f"Unknown `/memory` option `{arg_rest.strip()}`. Usage: `/memory` (menu), "
+                "`/memory init`, `/memory session`, `/memory note <text>`, `/memory path <file.md>`, "
+                "`/memory clear --yes`, `/memory on`, `/memory off`."
+            )
+            return SlashCommandResult()
         _append_memory_note(arg_rest)
         return SlashCommandResult()
 
@@ -2540,8 +2687,12 @@ async def dispatch_slash_command(
     if cmd == "/compact":
         animator = FermiCartoonAnimator(enabled=runtime.config.animations)
         animator.start("thinking", "Compacting scientific state ledger...")
+        runtime.last_compaction_archive = None
         try:
             summary = await runtime.compact_session(focus_hint=arg_rest)
+        except BackendError as exc:
+            emit(f"Error: compaction failed ({exc}). The conversation is unchanged.")
+            return SlashCommandResult()
         finally:
             await animator.stop()
         emit(
@@ -2551,6 +2702,8 @@ async def dispatch_slash_command(
                 width=terminal_width(),
             )
         )
+        if runtime.last_compaction_archive is not None:
+            emit(f"Full transcript before compaction: `{runtime.last_compaction_archive}`")
         return SlashCommandResult()
 
     if cmd == "/tree":

@@ -12,7 +12,11 @@ import signal
 import tempfile
 from typing import Any
 
-from fermilink.harness.tools.base import HarnessTool, ToolContext
+from fermilink.harness.tools.base import (
+    EXIT_FILE_LAUNCH_RECIPE,
+    HarnessTool,
+    ToolContext,
+)
 from fermilink.harness.types import ImageAttachment, ToolResultBlock
 
 MAX_READ_LINES = 2000
@@ -442,8 +446,9 @@ class BashTool(HarnessTool):
     def description(self) -> str:
         return (
             "Execute a bash command in the workspace. Output is truncated to the last "
-            "2000 lines or 50KB. For jobs running >30s, launch detached (`nohup cmd > run.log 2>&1 & echo $!`) "
-            "or via `sbatch`, then call `job_wait`."
+            "2000 lines or 50KB. For jobs running >30s, launch detached so the exit status is "
+            f"recorded (`{EXIT_FILE_LAUNCH_RECIPE}`) or via `sbatch`, then call `job_wait` "
+            "(pass `exit_files=['run.exit']` for a detached PID)."
         )
 
     @property

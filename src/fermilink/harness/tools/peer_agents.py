@@ -57,8 +57,8 @@ _COEXPLORE_SYSTEM_PROMPT = (
 
 _COEXPLORE_LENSES: tuple[str, ...] = (
     "Complementary Lens: Theoretical Physics & Exact Invariants (governing Hamiltonians/PDEs, symmetries, conservation laws, analytical transformations).",
-    "Complementary Lens: Numerical Algorithms & Discretization Stability (structure-preserving schemes, stiffness/CFL, complexity & call-budget scaling).",
-    "Complementary Lens: Experimental/Observable Signatures & Edge Regimes (limiting cases, OOD failure modes, diagnostic control checks).",
+    "Complementary Lens: Numerical Algorithms & Discretization Stability (structure-preserving schemes, stiffness/CFL, complexity scaling).",
+    "Complementary Lens: Experimental/Observable Signatures & Edge Regimes (limiting cases, failure modes outside the validated regime, diagnostic control checks).",
 )
 
 _CONSULT_SYSTEM_PROMPT = (
@@ -77,9 +77,9 @@ _AUDIT_SYSTEM_PROMPT = (
     "or delete any files and DO NOT run multi-minute sweeps. "
     "Verify the proposed equations, simulation inputs, code, or deliverables for:\n"
     "1) Dimensional/unit mismatches, conservation-law violations, or wrong physical constants/signs;\n"
-    "2) Exact function/oracle/instrument call-budget & shot-budget counts (including off-by-one uncached t=0 evaluations or sample-damage thresholds), boundary conditions, and discretization/CFL stability;\n"
-    "3) Out-of-distribution (OOD) / counterfactual / phase-boundary regimes, solver convergence guards, required scientific package imports, exact output schema keys, and untouched read-only input assets.\n"
-    "Start line 1 with `VERDICT: PASS` (only if all deliverables, budgets, and invariants hold) or `VERDICT: WARN` / `VERDICT: BLOCK`, then list specific falsifiable findings."
+    "2) Boundary and initial conditions, discretization and stability (time step, resolution, convergence), and off-by-one loop or indexing errors;\n"
+    "3) Limiting cases and sanity checks, whether the outputs support the stated conclusions, and whether input or reference data were left unaltered.\n"
+    "Start line 1 with `VERDICT: PASS` (only if everything you checked holds) or `VERDICT: WARN` / `VERDICT: BLOCK`, then list specific falsifiable findings."
 )
 
 _CRITIQUE_PROMPT_TEMPLATE = (

@@ -55,6 +55,7 @@ def resolve_harness_memory_path(
     """Resolve persistent research memory path inside `~/.fermilink`'s disk map for this job/workspace.
 
     Modes for `configured_memory` (or `FERMILINK_HARNESS_MEMORY_PATH`):
+
     - `None` / `""` / `"auto"` / `"workspace"` / `"default"` / `"init"`:
       `<sessions_root>/<cwd_slug>/memory.md`
     - `"session"` / `"job"`:
@@ -160,6 +161,33 @@ class SessionEntry:
         )
 
 
+# Tool outputs that are logs or lookups (safe to shorten once they are old). Outputs of
+# reasoning tools such as `peer_agents` are never trimmed.
+TRIMMABLE_TOOL_NAMES: frozenset[str] = frozenset({"bash", "job_wait", "read", "web_search"})
+_TRIM_HEAD_LINES = 10
+_TRIM_TAIL_LINES = 20
+_TRIM_HEAD_CHARS = 700
+_TRIM_TAIL_CHARS = 1400
+
+
+def build_trimmed_output_stub(content: str, *, archive_ref: str = "", n_images: int = 0) -> str:
+    """Shorten an old tool output to its first and last lines plus a pointer to the full text."""
+    lines = content.splitlines()
+    head = "\n".join(lines[:_TRIM_HEAD_LINES])[:_TRIM_HEAD_CHARS]
+    tail = "\n".join(lines[-_TRIM_TAIL_LINES:])[-_TRIM_TAIL_CHARS:] if len(lines) > _TRIM_HEAD_LINES else ""
+    where = f" Full output: `{archive_ref}`." if archive_ref else ""
+    image_note = (
+        f" {n_images} attached image(s) were dropped; read the image file again to view it."
+        if n_images
+        else ""
+    )
+    marker = (
+        f"[... older output shortened to keep the context lean: {len(lines)} lines, "
+        f"{len(content)} characters in total.{where}{image_note} ...]"
+    )
+    return "\n".join(part for part in (head, marker, tail) if part)
+
+
 class HarnessSession:
     """Persistent append-only tree session supporting `/fork`, `/compact`, and `--continue`."""
 
@@ -256,7 +284,7 @@ class HarnessSession:
         for entry in entries:
             session._entries.append(entry)
             session._by_id[entry.id] = entry
-            if entry.entry_type in {"meta", "message", "compaction"}:
+            if entry.entry_type in {"meta", "message", "compaction", "trim"}:
                 session.leaf_id = entry.id
                 if entry.entry_type == "message":
                     msg = ChatMessage.from_dict(entry.payload)
@@ -487,13 +515,120 @@ class HarnessSession:
         summary_markdown: str,
         *,
         usage: TokenUsage | None = None,
+        archive_path: Path | str | None = None,
     ) -> SessionEntry:
         self.latest_prompt_tokens = 0
         self.clear_cli_session_state()
         payload: dict[str, Any] = {"summary": summary_markdown}
         if usage is not None:
             payload["usage"] = usage.to_dict()
+        if archive_path:
+            payload["archive_path"] = str(archive_path)
         return self._append_entry("compaction", payload, advance_leaf=True)
+
+    def count_compactions(self) -> int:
+        """Number of compactions along the active branch."""
+        return sum(
+            1 for e in self.get_active_branch_entries() if e.entry_type == "compaction"
+        )
+
+    def render_active_transcript_markdown(self) -> str:
+        """Render everything the next compaction would replace, in full, as Markdown.
+
+        Nothing is truncated: user text, assistant text and reasoning, tool calls with their
+        arguments, and tool results are all written out so the archive is a complete record.
+        Images are referenced by source path, not embedded.
+        """
+        branch = self.get_active_branch_entries()
+        last_compaction_idx = -1
+        for idx, entry in enumerate(branch):
+            if entry.entry_type == "compaction":
+                last_compaction_idx = idx
+
+        lines: list[str] = [
+            "# FermiLink session archive",
+            "",
+            f"- Session: `{self.session_id}`",
+            f"- Workspace: `{self.cwd}`",
+            f"- Session file: `{self.session_path}`",
+            f"- Archived: {_utc_now_iso()}",
+        ]
+        for spec_id, state in sorted(self.cli_sessions.items()):
+            native_id = str(state.get("native_id") or "").strip()
+            if native_id:
+                lines.append(f"- Native session of `{spec_id}`: `{native_id}`")
+        lines.append("")
+
+        if last_compaction_idx >= 0:
+            prev = branch[last_compaction_idx].payload
+            lines.append("## Earlier compaction summary")
+            prev_archive = str(prev.get("archive_path") or "").strip()
+            if prev_archive:
+                lines.append(f"(Full transcript before that point: `{prev_archive}`)")
+            lines.append("")
+            lines.append(str(prev.get("summary") or "").strip())
+            lines.append("")
+
+        for entry in branch[last_compaction_idx + 1 :]:
+            if entry.entry_type != "message":
+                continue
+            msg = ChatMessage.from_dict(entry.payload)
+            if msg.role == "user":
+                lines.append(f"## User ({entry.timestamp})")
+                lines.append("")
+                lines.append(msg.text or "")
+                for img in msg.images:
+                    lines.append(f"[image: {img.source_path or img.media_type}]")
+            elif msg.role == "assistant":
+                label = (
+                    f"{msg.provider}/{msg.model_id}"
+                    if msg.provider and msg.model_id
+                    else (msg.model_id or "assistant")
+                )
+                lines.append(f"## Assistant: {label} ({entry.timestamp})")
+                lines.append("")
+                if msg.thinking.strip():
+                    lines.append("### Reasoning")
+                    lines.append("")
+                    lines.append(msg.thinking.strip())
+                    lines.append("")
+                if msg.text:
+                    lines.append(msg.text)
+                for tc in msg.tool_calls:
+                    lines.append("")
+                    lines.append(f"### Tool call: {tc.name} (`{tc.id}`)")
+                    lines.append("")
+                    lines.append("```json")
+                    lines.append(
+                        json.dumps(tc.arguments, indent=2, ensure_ascii=False, default=str)
+                    )
+                    lines.append("```")
+            elif msg.role == "tool":
+                for tr in msg.tool_results:
+                    status = " (error)" if tr.is_error else ""
+                    lines.append(
+                        f"## Tool result: {tr.name}{status} (`{tr.tool_call_id}`, {entry.timestamp})"
+                    )
+                    lines.append("")
+                    lines.append(tr.content or "")
+                    for img in tr.images:
+                        lines.append(f"[image: {img.source_path or img.media_type}]")
+            lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
+    def write_compaction_archive(self) -> Path | None:
+        """Save the full pre-compaction transcript next to the session file; return its path."""
+        try:
+            body = self.render_active_transcript_markdown()
+            folder = self.session_path.parent / "archive"
+            folder.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            seq = self.count_compactions() + 1
+            target = folder / f"{self.session_id}-compact-{seq:03d}-{stamp}.md"
+            target.write_text(body, encoding="utf-8")
+            return target
+        except OSError:
+            return None
 
     def get_active_branch_entries(self) -> list[SessionEntry]:
         """Walk parent pointers from `leaf_id` back to root, returning chronological order."""
@@ -522,12 +657,21 @@ class HarnessSession:
                 branch[last_compaction_idx].payload.get("summary") or ""
             ).strip()
             if summary:
+                archive = str(
+                    branch[last_compaction_idx].payload.get("archive_path") or ""
+                ).strip()
+                archive_note = (
+                    f"\n\n[The full transcript before this summary is archived at `{archive}`. "
+                    "Read it when you need an exact earlier detail that the summary omits.]"
+                    if archive
+                    else ""
+                )
                 messages.append(
                     ChatMessage(
                         role="user",
                         text=(
                             "[Scientific Session Compaction Summary — Preserved Context]\n"
-                            f"{summary}"
+                            f"{summary}{archive_note}"
                         ),
                     )
                 )
@@ -541,10 +685,137 @@ class HarnessSession:
         else:
             slice_entries = branch
 
-        for entry in slice_entries:
-            if entry.entry_type == "message":
-                messages.append(ChatMessage.from_dict(entry.payload))
+        stubs, last_trim_idx = self._collect_trim_stubs(slice_entries)
+        for idx, entry in enumerate(slice_entries):
+            if entry.entry_type != "message":
+                continue
+            msg = ChatMessage.from_dict(entry.payload)
+            if stubs and msg.role == "tool":
+                for pos, tr in enumerate(msg.tool_results):
+                    stub = stubs.get(f"{entry.id}:{pos}")
+                    if stub is not None:
+                        tr.content = stub
+                        tr.images = []
+            elif last_trim_idx is not None and idx < last_trim_idx and msg.role == "assistant":
+                # Shortening earlier outputs changes the history a signed reasoning block was
+                # produced against, so providers may reject it; drop those blocks on replay.
+                msg.thinking_signature = None
+                if msg.provider_content:
+                    msg.provider_content = [
+                        b
+                        for b in msg.provider_content
+                        if b.get("type") not in {"thinking", "redacted_thinking"}
+                    ] or None
+            messages.append(msg)
         return messages
+
+    @staticmethod
+    def _collect_trim_stubs(
+        slice_entries: list[SessionEntry],
+    ) -> tuple[dict[str, str], int | None]:
+        """Return `{"<entry_id>:<result_index>": stub}` and the index of the latest trim entry."""
+        stubs: dict[str, str] = {}
+        last_trim_idx: int | None = None
+        for idx, entry in enumerate(slice_entries):
+            if entry.entry_type != "trim":
+                continue
+            last_trim_idx = idx
+            raw = entry.payload.get("stubs")
+            if isinstance(raw, dict):
+                for key, stub in raw.items():
+                    if isinstance(key, str) and isinstance(stub, str):
+                        stubs[key] = stub
+        return stubs, last_trim_idx
+
+    def _slice_entries_since_compaction(self) -> list[SessionEntry]:
+        branch = self.get_active_branch_entries()
+        last_compaction_idx = -1
+        for idx, entry in enumerate(branch):
+            if entry.entry_type == "compaction":
+                last_compaction_idx = idx
+        return branch[last_compaction_idx + 1 :]
+
+    def plan_output_trim(
+        self,
+        *,
+        keep_recent: int = 6,
+        min_chars: int = 2_000,
+    ) -> tuple[list[tuple[str, str, str, int]], int, int]:
+        """Find old, bulky log-like tool outputs that can be shortened.
+
+        Returns `(candidates, reclaimable_chars, active_chars)` where each candidate is
+        `(key, tool_name, content, n_images)`. The most recent `keep_recent` tool results are
+        always left intact, as are outputs shorter than `min_chars` without images.
+        """
+        slice_entries = self._slice_entries_since_compaction()
+        stubs, _ = self._collect_trim_stubs(slice_entries)
+        results: list[tuple[str, str, str, int]] = []
+        active_chars = 0
+        for entry in slice_entries:
+            if entry.entry_type != "message":
+                continue
+            payload = entry.payload
+            active_chars += len(str(payload.get("text") or ""))
+            raw_results = payload.get("tool_results")
+            if payload.get("role") != "tool" or not isinstance(raw_results, list):
+                continue
+            for pos, item in enumerate(raw_results):
+                if not isinstance(item, dict):
+                    continue
+                key = f"{entry.id}:{pos}"
+                if key in stubs:
+                    active_chars += len(stubs[key])
+                    results.append((key, "", "", 0))  # already shortened
+                    continue
+                content = str(item.get("content") or "")
+                n_images = len(item.get("images") or [])
+                active_chars += len(content)
+                results.append((key, str(item.get("name") or ""), content, n_images))
+
+        older = results[: max(0, len(results) - max(0, keep_recent))]
+        candidates = [
+            c
+            for c in older
+            if c[1] in TRIMMABLE_TOOL_NAMES and (len(c[2]) >= min_chars or c[3] > 0)
+        ]
+        reclaimable = 0
+        for _key, _name, content, n_images in candidates:
+            stub_len = len(build_trimmed_output_stub(content, archive_ref="x" * 120))
+            # An attached plot costs roughly as much context as a few thousand characters.
+            reclaimable += max(0, len(content) - stub_len) + 6_000 * n_images
+        return candidates, reclaimable, active_chars
+
+    def apply_output_trim(
+        self, candidates: list[tuple[str, str, str, int]]
+    ) -> tuple[int, Path | None]:
+        """Shorten the given outputs in the working context; the full text is saved to disk.
+
+        The original session entries are never modified, so nothing is lost: each full
+        output is also written to a plain-text file the agent can read back on demand.
+        """
+        if not candidates:
+            return 0, None
+        folder: Path | None = self.session_path.parent / "archive" / f"{self.session_id}-outputs"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            folder = None
+        stubs: dict[str, str] = {}
+        for key, name, content, n_images in candidates:
+            archive_ref = ""
+            if folder is not None:
+                safe_key = re.sub(r"[^A-Za-z0-9_.-]", "_", key)
+                target = folder / f"{safe_key}-{name or 'tool'}.txt"
+                try:
+                    target.write_text(content, encoding="utf-8")
+                    archive_ref = str(target)
+                except OSError:
+                    archive_ref = ""
+            stubs[key] = build_trimmed_output_stub(
+                content, archive_ref=archive_ref, n_images=n_images
+            )
+        self._append_entry("trim", {"stubs": stubs}, advance_leaf=True)
+        return len(stubs), folder
 
     def list_branch_checkpoints(self) -> list[tuple[str, str, str]]:
         """Return `(entry_id, role_or_type, preview)` along current branch for `/tree` & `/fork`."""
@@ -644,6 +915,31 @@ class HarnessSession:
                     by_model.setdefault(f"peer:{spec_id}", TokenUsage()).add(u)
 
         return master_totals, peer_totals, by_model
+
+    def compute_api_cost_usd(self) -> tuple[float, float]:
+        """Return `(master_cost, peer_cost)` counting only pay-per-token API usage.
+
+        Usage reported by wrapped agent CLIs (subscription tools) is excluded.
+        """
+        master_cost = 0.0
+        peer_cost = 0.0
+        for entry in self._entries:
+            if entry.entry_type == "message":
+                raw_usage = entry.payload.get("usage")
+                if entry.payload.get("role") != "assistant" or not isinstance(raw_usage, dict):
+                    continue
+                if not raw_usage.get("is_harness_or_sub"):
+                    master_cost += max(0.0, float(raw_usage.get("cost_usd") or 0.0))
+            elif entry.entry_type in {"compaction", "peer_usage"}:
+                raw_usage = entry.payload.get("usage")
+                if not isinstance(raw_usage, dict) or raw_usage.get("is_harness_or_sub"):
+                    continue
+                cost = max(0.0, float(raw_usage.get("cost_usd") or 0.0))
+                if entry.entry_type == "compaction":
+                    master_cost += cost
+                else:
+                    peer_cost += cost
+        return master_cost, peer_cost
 
     def active_jobs_summary(self) -> list[TrackedJob]:
         active_states = {

@@ -17,6 +17,7 @@ from fermilink.harness.backends.base import (
     ToolSchema,
     emit_event,
     iter_sse_payloads,
+    backend_error_from_transport,
     raise_for_http_error,
 )
 from fermilink.harness.types import (
@@ -329,18 +330,19 @@ class OpenAICompatApiBackend(AgentBackend):
             self.spec.provider, self.spec.model_id
         ):
             payload["reasoning_effort"] = effort
-        elif effort == "xhigh" and _supports_openai_reasoning_effort(
+        elif effort in {"xhigh", "max"} and _supports_openai_reasoning_effort(
             self.spec.provider, self.spec.model_id
         ):
+            # `xhigh`/`max` are FermiLink levels; send the highest effort this API path uses.
             payload["reasoning_effort"] = "high"
         elif self.spec.provider in {"local", "openai-compat"} and self.spec.supports_thinking:
             if effort == "off":
                 payload["chat_template_kwargs"] = {"enable_thinking": False}
-            elif effort in {"low", "medium", "high", "xhigh"}:
+            elif effort in {"low", "medium", "high", "xhigh", "max"}:
                 payload["chat_template_kwargs"] = {
                     "enable_thinking": True,
                     "preserve_thinking": True,
-                    "reasoning_effort": effort,
+                    "reasoning_effort": "xhigh" if effort == "max" else effort,
                 }
 
         headers = {
@@ -472,6 +474,8 @@ class OpenAICompatApiBackend(AgentBackend):
                             )
                         if isinstance(u.get("cost"), (int, float)):
                             reported_cost = float(u["cost"])
+        except httpx.HTTPError as exc:
+            raise backend_error_from_transport(self.spec.provider, exc) from exc
         finally:
             if owns_client:
                 await client.aclose()
@@ -552,7 +556,7 @@ class OpenAICompatApiBackend(AgentBackend):
     ) -> AssistantTurnResult:
         endpoint = f"{self.base_url}/responses"
         effort = (reasoning_effort or "high").strip().lower()
-        mapped_effort = "high" if effort == "xhigh" else effort
+        mapped_effort = "high" if effort in {"xhigh", "max"} else effort
 
         payload: dict[str, Any] = {
             "model": self.spec.model_id,
@@ -662,6 +666,8 @@ class OpenAICompatApiBackend(AgentBackend):
                                 reasoning_tokens = int(
                                     out_det.get("reasoning_tokens") or 0
                                 )
+        except httpx.HTTPError as exc:
+            raise backend_error_from_transport("OpenAI Responses", exc) from exc
         finally:
             if owns_client:
                 await client.aclose()

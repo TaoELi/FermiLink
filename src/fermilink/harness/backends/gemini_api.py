@@ -16,6 +16,7 @@ from fermilink.harness.backends.base import (
     ToolSchema,
     emit_event,
     iter_sse_payloads,
+    backend_error_from_transport,
     raise_for_http_error,
 )
 from fermilink.harness.types import (
@@ -33,6 +34,7 @@ _GEMINI_THINKING_BUDGETS = {
     "medium": 4096,
     "high": 8192,
     "xhigh": 16384,
+    "max": 24576,
 }
 
 _GEMINI_THINKING_LEVELS = {
@@ -40,6 +42,7 @@ _GEMINI_THINKING_LEVELS = {
     "medium": "MEDIUM",
     "high": "HIGH",
     "xhigh": "HIGH",
+    "max": "HIGH",
 }
 
 
@@ -304,6 +307,8 @@ class GeminiApiBackend(AgentBackend):
                             meta.get("thoughtsTokenCount") or reasoning_tokens
                         )
                         output_tokens = cand_tot + reasoning_tokens
+        except httpx.HTTPError as exc:
+            raise backend_error_from_transport("Gemini", exc) from exc
         finally:
             if owns_client:
                 await client.aclose()

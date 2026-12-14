@@ -25,62 +25,12 @@ from fermilink.harness.packages_catalog import (
     normalize_pkg_slug,
 )
 from fermilink.harness.session import resolve_harness_memory_path
+from fermilink.harness.tools.base import EXIT_FILE_LAUNCH_RECIPE
 from fermilink.harness.types import ModelSpec
 from fermilink.packages import PACKAGE_DEPENDENCY_IDS_KEY
 from fermilink.packages.package_registry import load_registry
 
 MAX_AGENTS_MD_CHARS = 4_000
-
-_EXPERIMENT_ENV_EXACT_KEYS: tuple[str, ...] = (
-    "PB_INSTRUMENT_URL",
-    "FERMILINK_INSTRUMENT_URL",
-    "INSTRUMENT_SERVER_URL",
-    "LAB_INSTRUMENT_URL",
-)
-_EXPERIMENT_WORKSPACE_MARKERS: tuple[str, ...] = (
-    "INSTRUMENT.md",
-    "LAB_PROTOCOL.md",
-    "sample_budget.json",
-    "shot_budget.json",
-    "virtual_instrument.py",
-    "instrument_client.py",
-    "counterfactual_queries.json",
-    "instrument_log.jsonl",
-)
-
-
-def detect_stateful_experiment_signals(cwd: Path) -> list[str]:
-    """Detect stateful instrument / limited-shot laboratory markers in env or `cwd`."""
-    signals: list[str] = []
-    seen: set[str] = set()
-    for k, val in os.environ.items():
-        if not val or not val.strip():
-            continue
-        ku = k.upper()
-        if ku in _EXPERIMENT_ENV_EXACT_KEYS or ku.endswith(("_INSTRUMENT_URL", "_LAB_URL")):
-            tag = f"env:{k}"
-            if tag not in seen:
-                seen.add(tag)
-                signals.append(tag)
-
-    try:
-        root = cwd.resolve()
-    except OSError:
-        return signals
-    if not root.is_dir():
-        return signals
-
-    for marker in _EXPERIMENT_WORKSPACE_MARKERS:
-        cand = root / marker
-        try:
-            if cand.is_file():
-                if marker not in seen:
-                    seen.add(marker)
-                    signals.append(marker)
-        except OSError:
-            continue
-    return signals
-
 
 @dataclass(frozen=True)
 class SkillEntry:
@@ -674,7 +624,8 @@ def build_minimal_system_prompt(
 
     if is_cli_harness:
         cli_helpers = [
-            "- `fermilink-job-wait --pid <PID> [--slurm <JOBID>] [--interval 60] [--log run.log]`: zero-token Python PID/SLURM waiter (syncs `/jobs`).",
+            "- `fermilink-job-wait --pid <PID> [--exit-file run.exit] [--slurm <JOBID>] [--interval 60] [--log run.log]`: zero-token Python PID/SLURM waiter (syncs `/jobs`). "
+            f"To have a detached job's exit status verified, launch it as `{EXIT_FILE_LAUNCH_RECIPE}`.",
             "- `fermilink-peer [--mode coexplore|consult|audit|delegate] [--file <path>] \"<question>\"`: concurrent peer consultation.",
         ]
         sections.append(
@@ -701,7 +652,8 @@ def build_minimal_system_prompt(
 
         rules = [
             "Use `read`/`edit`/`write` for files and `bash` for shell commands (`ls`, `rg`, compilation, job launch, post-processing).",
-            "Launch long local jobs (>30s) detached (`nohup`/`setsid` with stdout/stderr redirected to log files and echo `$!`) or submit SLURM jobs via `sbatch`.",
+            f"Launch long local jobs (>30s) detached with their exit status recorded (`{EXIT_FILE_LAUNCH_RECIPE}`) or submit SLURM jobs via `sbatch`.",
+            "A job reported as EXITED or LEFT_QUEUE has ended with unknown status: inspect its log before treating it as successful.",
             "NEVER busy-poll running jobs with `sleep` in `bash`; call `job_wait` so Python monitors PIDs/SLURM jobs and log errors at zero token cost.",
             "Inspect generated plots/figures (`.png`/`.jpg`) with `read` to verify physical trends, units, and absence of numerical artifacts.",
             "Keep scientific scripts clear, linear, and reproducible; state physical units, parameter provenance, and convergence checks explicitly.",
@@ -721,17 +673,6 @@ def build_minimal_system_prompt(
             )
 
     sections.append("<rules>\n" + "\n".join(f"- {r}" for r in rules) + "\n</rules>")
-
-    exp_signals = detect_stateful_experiment_signals(cwd)
-    if exp_signals:
-        triggers_attr = xml_escape(", ".join(exp_signals[:6]))
-        sections.append(
-            f'<experimental_protocol triggers="{triggers_attr}">\n'
-            "- Stateful/budgeted instrument workspace detected: inspect protocol docs, reference/calibration files, and exact shot & sample-integrity budgets BEFORE firing any live shot.\n"
-            "- Allocate your full safe shot budget deliberately across all required calibration, spectroscopic/anharmonicity, and phase-transition regimes (never waste shots on uncalibrated guesses) while keeping live sample/cell integrity strictly undamaged (`integrity = 1.0`).\n"
-            "- NEVER fire live shots into solvent-boiling, bleaching, or thermal-damage regimes; evaluate OOD/boiling/saturation counterfactual queries analytically from your safe sub-damage physical model fits.\n"
-            "</experimental_protocol>"
-        )
 
     # Active `/pkg` reasoning block (official GitHub/GitLab repo, official docs, local runtime & skills)
     if active_package_ids and package_catalog:

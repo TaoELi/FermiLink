@@ -7,8 +7,12 @@ import base64
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
+import time
+from typing import Any
 
 import httpx
 import pytest
@@ -36,6 +40,7 @@ from fermilink.harness.prompt import (
     discover_scientific_skills,
 )
 from fermilink.harness.session import HarnessSession, TrackedJob
+from fermilink.harness.tools import job_wait as jw
 from fermilink.harness.tools import (
     BashTool,
     EditTool,
@@ -50,9 +55,16 @@ from fermilink.harness.types import (
     ChatMessage,
     StreamEvent,
     TokenUsage,
+    ToolResultBlock,
     estimate_cost_usd,
     format_compact_tokens,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_fermilink_home(tmp_path: Path, monkeypatch) -> None:
+    """Keep every test away from the real `~/.fermilink` (tests may still set their own)."""
+    monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink-isolated"))
 
 
 def _sse_response(events: list[tuple[str | None, str]]) -> httpx.Response:
@@ -211,7 +223,11 @@ def test_anthropic_sse_backend_streams_thinking_tools_and_cache() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
-        assert body["thinking"]["type"] == "enabled"
+        # Claude 4.6+ takes adaptive thinking plus an effort level, and a large output ceiling.
+        assert body["thinking"]["type"] == "adaptive"
+        assert "budget_tokens" not in body["thinking"]
+        assert body["output_config"] == {"effort": "high"}
+        assert body["max_tokens"] >= 32_000
         return _sse_response(
             [
                 (
@@ -3288,7 +3304,7 @@ def test_p1_coexplore_default_stage3_audit_and_proactive_cache_compaction(
             assert rt.memory_path is not None
             assert "VERDICT: PASS" in rt.memory_path.read_text(encoding="utf-8")
 
-            # 4. P1.2: Proactive cache-read economy trigger fires even when `latest_prompt_tokens` << 85% of 200k!
+            # 4. Compaction triggers: context pressure by default, cache-read economy only when opted in
             from fermilink.harness.types import TokenUsage
 
             rt.session.append_message(ChatMessage(role="user", text="Turn 1"))
@@ -3318,11 +3334,21 @@ def test_p1_coexplore_default_stage3_audit_and_proactive_cache_compaction(
                     ),
                 )
             )
-            # Cumulative branch cache_read = 940,000 >= 900,000 across 2 turns, while context_tokens=31k << 170k (85%)!
+            # Cumulative branch cache_read = 940,000 across 2 turns, while context_tokens=31k << 170k (85%).
+            # By default only real context pressure triggers compaction, so nothing fires here...
             assert rt.session.latest_prompt_tokens == 31_000
+            assert rt.config.auto_compact_economy is False
+            assert rt.should_auto_compact_pre_turn() is False
+            # ...and the cache-read / turn-count triggers apply only when explicitly opted in.
+            rt.config.auto_compact_economy = True
             assert rt.should_auto_compact_pre_turn() is True
 
             await rt.compact_session()
+            # The full pre-compaction transcript is archived and referenced from the summary.
+            assert rt.last_compaction_archive is not None
+            archive_txt = rt.last_compaction_archive.read_text(encoding="utf-8")
+            assert "Turn 1" in archive_txt and "Done 2" in archive_txt
+            assert str(rt.last_compaction_archive) in rt.session.build_active_messages()[0].text
             # After compaction, active branch metrics reset AND compacted ledger is synced to `~/.fermilink` memory!
             assert rt.should_auto_compact_pre_turn() is False
             mem_txt = rt.memory_path.read_text(encoding="utf-8")
@@ -3390,39 +3416,29 @@ def test_p1_3_turn_wall_clock_budget_triggers_75pct_wrapup_sprint(
     asyncio.run(_run())
 
 
-def test_p1_4_auto_detected_stateful_experiment_protocol_injection(
+def test_system_prompt_has_no_workspace_triggered_protocol_block(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Verify P1.4 injects `<experimental_protocol>` ONLY on stateful/instrument workspaces and adds 0 tokens otherwise."""
-    from fermilink.harness.prompt import detect_stateful_experiment_signals
-
-    for k in list(os.environ):
-        if k.upper().endswith(("_INSTRUMENT_URL", "_LAB_URL")):
-            monkeypatch.delenv(k, raising=False)
-
-    normal_ws = tmp_path / "normal_theory"
-    normal_ws.mkdir()
-    assert detect_stateful_experiment_signals(normal_ws) == []
-    p_normal = build_minimal_system_prompt(
-        cwd=normal_ws, tool_summaries=[], skills=[], is_cli_harness=True
+    """The core prompt must not change because of benchmark-style file names or env variables."""
+    plain_ws = tmp_path / "plain_ws"
+    plain_ws.mkdir()
+    p_plain = build_minimal_system_prompt(
+        cwd=plain_ws, tool_summaries=[], skills=[], is_cli_harness=True
     )
-    assert "<experimental_protocol" not in p_normal
 
-    lab_ws = tmp_path / "vsc_lab"
+    lab_ws = tmp_path / "lab_ws"
     lab_ws.mkdir()
-    (lab_ws / "INSTRUMENT.md").write_text("# VSC Condensation Lab\n", encoding="utf-8")
+    (lab_ws / "INSTRUMENT.md").write_text("# Lab notes\n", encoding="utf-8")
     (lab_ws / "counterfactual_queries.json").write_text("[]\n", encoding="utf-8")
     monkeypatch.setenv("PB_INSTRUMENT_URL", "http://127.0.0.1:18999")
-
-    signals = detect_stateful_experiment_signals(lab_ws)
-    assert "env:PB_INSTRUMENT_URL" in signals
-    assert "INSTRUMENT.md" in signals
     p_lab = build_minimal_system_prompt(
         cwd=lab_ws, tool_summaries=[], skills=[], is_cli_harness=True
     )
-    assert "<experimental_protocol" in p_lab
-    assert "integrity = 1.0" in p_lab
-    assert "solvent-boiling" in p_lab
+
+    assert "<experimental_protocol" not in p_lab
+    assert p_lab.replace(str(lab_ws.resolve()), "") == p_plain.replace(
+        str(plain_ws.resolve()), ""
+    )
 
 
 def test_p2_1_codex_and_claude_cli_prompt_and_tool_schema_slimming(
@@ -3573,57 +3589,67 @@ def test_p2_2_and_p2_3_sandwich_routing_and_deterministic_deliverable_preflight(
     assert parsed.worker == "local/chemflow-qwen4"
     assert parsed.turn_budget == 900
 
-    # 2. P2.3 Deterministic preflight checks: reference tampering, SyntaxError, N+1 loop budget risk, and JSON NaN
+    # 2. Deterministic file checks: protected files, syntax errors, and JSON validity
     ws = tmp_path / "preflight_ws"
     ws.mkdir()
-    ref_file = ws / "reference_oracle.py"
-    ref_file.write_text("BUDGET = 180\n", encoding="utf-8")
+    ref_file = ws / "reference_energies.csv"
+    ref_file.write_text("E\n-1.0\n", encoding="utf-8")
+    ref_file.chmod(0o444)  # read-only = declared protected by the user
+    readme = ws / "README.md"
+    readme.write_text("notes\n", encoding="utf-8")
+    (ws / "tests").mkdir()
+    test_file = ws / "tests" / "test_energy.py"
+    test_file.write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    big_data = ws / "reference_data.bin"
+    big_data.write_bytes(b"\0" * 400_000)
+    scratch = ws / "scratch_old.txt"
+    scratch.write_text("old\n", encoding="utf-8")
     snap = snapshot_workspace_deliverables(ws)
+    assert big_data.resolve() in snap  # large and binary files are covered too
 
-    # 2a) Clean guarded RESPA loop (180 calls, 0 off-by-one) + finite JSON -> 0 findings!
-    (ws / "clean_respa.py").write_text(
-        "def integrate(oracle, x, n_steps=180):\n"
-        "    f = oracle.eval_real(x)\n"
+    # 2a) New, valid files -> no findings (a textbook integrator loop is not flagged)
+    (ws / "integrate.py").write_text(
+        "def integrate(force, x, n_steps=180):\n"
+        "    f = force(x)\n"
         "    for step in range(n_steps):\n"
         "        x = x + 0.01 * f\n"
-        "        if step + 1 < n_steps:\n"
-        "            f = oracle.eval_real(x)\n"
+        "        f = force(x)\n"
         "    return x\n",
         encoding="utf-8",
     )
-    (ws / "clean_out.json").write_text('{"energy_drift": 1.2e-7}\n', encoding="utf-8")
+    (ws / "clean_out.json").write_text(
+        '{"energy_drift": 1.2e-7, "norm_ord": "inf"}\n', encoding="utf-8"
+    )
     findings_ok, crit_ok = run_deterministic_deliverable_preflight(ws, snap)
     assert findings_ok == []
     assert crit_ok is False
 
-    # 2b) Unguarded N+1 `eval_real` loop -> deterministic `[WARN:OFF_BY_ONE_BUDGET_RISK]`!
-    (ws / "buggy_respa.py").write_text(
-        "def integrate(oracle, x, n_steps=180):\n"
-        "    f = oracle.eval_real(x)\n"
-        "    for step in range(n_steps):\n"
-        "        x = x + 0.01 * f\n"
-        "        f = oracle.eval_real(x)\n"
-        "    return x\n",
-        encoding="utf-8",
-    )
-    findings_n1, crit_n1 = run_deterministic_deliverable_preflight(
-        ws, snap, changed_files=["buggy_respa.py"]
-    )
-    assert crit_n1 is False
-    assert any("OFF_BY_ONE_BUDGET_RISK" in f and "eval_real" in f for f in findings_n1)
+    # 2b) Ordinary edits (README, tests) and a deleted scratch file are reported, never critical
+    readme.write_text("notes\nmore\n", encoding="utf-8")
+    test_file.write_text("def test_x():\n    assert 1 == 1\n", encoding="utf-8")
+    scratch.unlink()
+    findings_edit, crit_edit = run_deterministic_deliverable_preflight(ws, snap)
+    joined_edit = "\n".join(findings_edit)
+    assert crit_edit is False
+    assert "CRITICAL" not in joined_edit
+    assert "NOTE:MODIFIED_FILES" in joined_edit and "README.md" in joined_edit
+    assert "WARN:DELETED_FILES" in joined_edit and "scratch_old.txt" in joined_edit
 
-    # 2c) Non-finite JSON (`NaN`), Python `SyntaxError`, and modified pre-existing reference asset -> critical!
-    ref_file.write_text("BUDGET = 999999  # tampered!\n", encoding="utf-8")
+    # 2c) A changed read-only file and a syntax error are critical; NaN in JSON is a warning;
+    #     a changed large binary file is detected as well
+    ref_file.chmod(0o644)
+    ref_file.write_text("E\n-999\n", encoding="utf-8")
+    big_data.write_bytes(b"\1" * 400_001)
     (ws / "bad_metrics.json").write_text('{"rate_k": NaN}\n', encoding="utf-8")
     (ws / "broken.py").write_text("def f(:\n    pass\n", encoding="utf-8")
-    findings_crit, crit_flag = run_deterministic_deliverable_preflight(
-        ws, snap, changed_files=["bad_metrics.json", "broken.py"]
-    )
+    findings_crit, crit_flag = run_deterministic_deliverable_preflight(ws, snap)
     assert crit_flag is True
     joined_f = "\n".join(findings_crit)
-    assert "MODIFIED_REFERENCE_ASSET" in joined_f
-    assert "NON_FINITE_JSON" in joined_f
-    assert "PYTHON_SYNTAX_ERROR" in joined_f
+    assert "CRITICAL:PROTECTED_FILE_CHANGED" in joined_f
+    assert "reference_energies.csv" in joined_f
+    assert "reference_data.bin" in joined_f
+    assert "WARN:NON_FINITE_JSON" in joined_f
+    assert "CRITICAL:PYTHON_SYNTAX_ERROR" in joined_f
 
     # 3. P2.2 Asymmetric Sandwich Routing in `/coexplore` + `/worker` + `/budget`
     def peer_mock(_req: httpx.Request) -> httpx.Response:
@@ -3691,3 +3717,1553 @@ def test_p2_2_and_p2_3_sandwich_routing_and_deterministic_deliverable_preflight(
             )
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Reliability, context management, and command-safety fixes (2026-12-14)
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedBackend:
+    """Minimal backend stub: replays a scripted list of results or exceptions."""
+
+    def __init__(self, script: list) -> None:
+        self.script = list(script)
+        self.calls: list[dict] = []
+
+    async def stream_turn(self, **kwargs):
+        self.calls.append(kwargs)
+        item = self.script.pop(0) if self.script else self._final()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    @staticmethod
+    def _final():
+        from fermilink.harness.types import AssistantTurnResult
+
+        msg = ChatMessage(role="assistant", text="done", usage=TokenUsage())
+        return AssistantTurnResult(message=msg, usage=TokenUsage())
+
+
+def _api_runtime(tmp_path: Path, monkeypatch, backend, **config_kwargs) -> HarnessRuntime:
+    from fermilink.harness import loop as loop_mod
+    from fermilink.harness.types import ModelSpec
+
+    monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
+    monkeypatch.setattr(loop_mod, "create_backend", lambda *a, **k: backend)
+    monkeypatch.setattr(loop_mod, "TRANSIENT_RETRY_DELAYS_SEC", (0.0, 0.0))
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    cfg = HarnessConfig(
+        master=ModelSpec(backend="api", provider="anthropic", model_id="claude-opus-5-5"),
+        collab_mode="off",
+        **config_kwargs,
+    )
+    return HarnessRuntime(
+        cwd=ws,
+        config=cfg,
+        config_path=tmp_path / "harness.json",
+        auth_path=tmp_path / "auth.json",
+        sessions_root=tmp_path / "sessions",
+    )
+
+
+def _tool_turn(call_id: str, command: str = "echo hi", stop_reason: str = "tool_use"):
+    from fermilink.harness.types import AssistantTurnResult, ToolCallBlock
+
+    msg = ChatMessage(
+        role="assistant",
+        text="",
+        tool_calls=[ToolCallBlock(id=call_id, name="bash", arguments={"command": command})],
+        usage=TokenUsage(input_tokens=10, output_tokens=5),
+    )
+    return AssistantTurnResult(message=msg, usage=msg.usage, stop_reason=stop_reason)
+
+
+def test_transient_failures_are_retried_then_reported(tmp_path: Path, monkeypatch) -> None:
+    """Rate limits, overloads, and dropped connections are retried with a visible notice."""
+    from fermilink.harness.backends import BackendError, TransientBackendError
+    from fermilink.harness.backends.base import (
+        backend_error_from_transport,
+        raise_for_http_error,
+    )
+
+    # Transport failures and retryable HTTP statuses map to the retryable error type.
+    assert isinstance(
+        backend_error_from_transport("X", httpx.ConnectError("refused")), TransientBackendError
+    )
+    assert isinstance(
+        backend_error_from_transport("X", httpx.ReadTimeout("slow")), TransientBackendError
+    )
+
+    async def _status_error(code: int) -> Exception:
+        try:
+            await raise_for_http_error(httpx.Response(code, json={"error": {"message": "m"}}), "X")
+        except BackendError as exc:
+            return exc
+        raise AssertionError("expected an error")
+
+    assert isinstance(asyncio.run(_status_error(529)), TransientBackendError)
+    assert isinstance(asyncio.run(_status_error(429)), TransientBackendError)
+    assert not isinstance(asyncio.run(_status_error(400)), TransientBackendError)
+
+    # One transient failure, then success: the turn completes and the user is told.
+    backend = _ScriptedBackend([TransientBackendError("X is overloaded")])
+    rt = _api_runtime(tmp_path, monkeypatch, backend)
+    events: list[StreamEvent] = []
+    reply = asyncio.run(rt.run_user_turn("hello", on_event=events.append))
+    assert reply is not None and reply.text == "done"
+    notices = [e.text for e in events if e.kind == "notice"]
+    assert any("Retrying" in n and "overloaded" in n for n in notices)
+
+    # Failures beyond the retry allowance surface as an ordinary, catchable error.
+    backend2 = _ScriptedBackend([TransientBackendError("down")] * 5)
+    rt2 = _api_runtime(tmp_path, monkeypatch, backend2)
+    with pytest.raises(BackendError):
+        asyncio.run(rt2.run_user_turn("hello"))
+    assert len(backend2.calls) == 3  # first try + two retries
+
+
+def test_network_failure_from_api_backend_is_a_backend_error() -> None:
+    """A refused connection must not escape as a raw `httpx` exception."""
+    from fermilink.harness.backends import BackendError
+    from fermilink.harness.types import ModelSpec
+
+    def refuse(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("All connection attempts failed")
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as client:
+            for backend in (
+                AnthropicApiBackend(
+                    ModelSpec(backend="api", provider="anthropic", model_id="claude-opus-5-5"),
+                    api_key="k",
+                    http_client=client,
+                ),
+                OpenAICompatApiBackend(
+                    ModelSpec(backend="api", provider="local", model_id="m"),
+                    api_key="EMPTY",
+                    base_url="http://127.0.0.1:9/v1",
+                    http_client=client,
+                ),
+                GeminiApiBackend(
+                    ModelSpec(backend="api", provider="gemini", model_id="gemini-2.5-pro"),
+                    api_key="k",
+                    http_client=client,
+                ),
+            ):
+                with pytest.raises(BackendError):
+                    await backend.stream_turn(
+                        system_prompt="s",
+                        messages=[ChatMessage(role="user", text="hi")],
+                        tools=[],
+                    )
+
+    asyncio.run(_run())
+
+
+def test_custom_base_url_outranks_provider_default(tmp_path: Path, monkeypatch) -> None:
+    """An endpoint set by env var or `/login` is used; the key is not sent to the default host."""
+    monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-real")
+    auth = tmp_path / "auth.json"
+    spec = parse_model_spec("openai/gpt-5.4")
+
+    assert resolve_api_credentials(spec, auth_path=auth)[1] == "https://api.openai.com/v1"
+    monkeypatch.setenv("FERMILINK_OPENAI_BASE_URL", "https://gateway.example/v1")
+    assert resolve_api_credentials(spec, auth_path=auth)[1] == "https://gateway.example/v1"
+    monkeypatch.delenv("FERMILINK_OPENAI_BASE_URL")
+    save_stored_auth(
+        "openai", api_key="sk-stored", base_url="https://stored.example/v1", auth_path=auth
+    )
+    assert resolve_api_credentials(spec, auth_path=auth)[1] == "https://stored.example/v1"
+
+
+def test_destructive_and_mistyped_commands_change_nothing(tmp_path: Path, monkeypatch) -> None:
+    """`/memory clear` needs confirmation and keeps a backup; typos do not become settings."""
+    from fermilink.harness import commands as commands_mod
+
+    rt = _api_runtime(tmp_path, monkeypatch, _ScriptedBackend([]))
+    monkeypatch.setattr(commands_mod, "probe_slurm_partitions", lambda *a, **k: [])
+    out: list[str] = []
+
+    async def _cmd(line: str) -> None:
+        await dispatch_slash_command(line, runtime=rt, emit=out.append)
+
+    async def _run() -> None:
+        await _cmd("/memory init")
+        await _cmd("/memory note lattice constant a = 3.52 angstrom")
+        mem = rt.memory_path
+        assert mem is not None and "3.52" in mem.read_text(encoding="utf-8")
+
+        # Without confirmation nothing is touched.
+        out.clear()
+        await _cmd("/memory clear")
+        assert mem.is_file() and "--yes" in out[-1]
+        # A mistyped single word is not appended as a note.
+        before = mem.read_text(encoding="utf-8")
+        await _cmd("/memory hlep")
+        assert mem.read_text(encoding="utf-8") == before and "Unknown `/memory` option" in out[-1]
+        # Confirmed: the old notes survive as a dated backup.
+        await _cmd("/memory clear --yes")
+        assert not mem.exists()
+        backups = list(mem.parent.glob(f"{mem.name}.cleared-*"))
+        assert len(backups) == 1 and "3.52" in backups[0].read_text(encoding="utf-8")
+
+        # `/hpc help` and `/hpc use` print usage instead of saving a partition named after them.
+        for line in ("/hpc help", "/hpc use"):
+            out.clear()
+            await _cmd(line)
+            assert "Usage" in out[-1]
+            assert rt.config.hpc_profile is None and rt.hpc_profile_data is None
+
+        # Unknown package names are not registered; `/pkg remove` unpins.
+        out.clear()
+        await _cmd("/pkg pyscff")
+        assert rt.config.pinned_packages == [] and "not in the package catalog" in out[-1]
+        assert "pyscf" in out[-1]  # close-match suggestion
+        await _cmd("/pkg pyscf")
+        assert rt.config.pinned_packages == ["pyscf"]
+        await _cmd("/pkg remove pyscf")
+        assert rt.config.pinned_packages == []
+
+        # Unknown provider, bad animation value, and a non-finite budget are rejected.
+        out.clear()
+        await _cmd("/login antropic sk-x")
+        assert "unknown provider" in out[-1] and not (tmp_path / "auth.json").exists()
+        anim_before = rt.config.animations
+        await _cmd("/anim of")
+        assert rt.config.animations is anim_before and "Usage" in out[-1]
+        await _cmd("/budget inf")
+        assert rt.config.turn_budget_sec == 0 and "Usage" in out[-1]
+
+    asyncio.run(_run())
+
+
+def test_hpc_partition_is_checked_against_the_cluster(tmp_path: Path, monkeypatch) -> None:
+    from fermilink.harness import commands as commands_mod
+    from fermilink.harness.prompt import SlurmPartitionInfo
+
+    rt = _api_runtime(tmp_path, monkeypatch, _ScriptedBackend([]))
+    monkeypatch.setattr(
+        commands_mod,
+        "probe_slurm_partitions",
+        lambda *a, **k: [SlurmPartitionInfo(name="regular", is_default=True)],
+    )
+    out: list[str] = []
+
+    async def _run() -> None:
+        await dispatch_slash_command("/hpc reguler", runtime=rt, emit=out.append)
+        assert "not a partition on this cluster" in out[-1] and rt.config.hpc_profile is None
+        await dispatch_slash_command("/hpc regular --time=01:00:00", runtime=rt, emit=out.append)
+        assert rt.config.hpc_profile is not None
+        assert rt.config.hpc_profile["slurm_default_partition"] == "regular"
+
+    asyncio.run(_run())
+
+
+def test_stale_tool_outputs_are_shortened_and_kept_on_disk(tmp_path: Path, monkeypatch) -> None:
+    """Old log-like outputs shrink in the working context; originals stay readable on disk."""
+    from fermilink.harness.types import ToolCallBlock, ToolResultBlock
+
+    rt = _api_runtime(tmp_path, monkeypatch, _ScriptedBackend([]))
+    sess = rt.session
+    sess.append_message(ChatMessage(role="user", text="run the sweep"))
+    big_log = "\n".join(f"step {i} energy = {-1.0 - i * 1e-3:.6f}" for i in range(2000))
+    for i in range(12):
+        name = "peer_agents" if i == 1 else "bash"
+        sess.append_message(
+            ChatMessage(
+                role="assistant",
+                tool_calls=[ToolCallBlock(id=f"c{i}", name=name, arguments={"command": f"run {i}"})],
+                usage=TokenUsage(input_tokens=1000, output_tokens=10),
+            )
+        )
+        sess.append_message(
+            ChatMessage(
+                role="tool",
+                tool_results=[ToolResultBlock(tool_call_id=f"c{i}", name=name, content=big_log)],
+            )
+        )
+
+    before_chars = sum(len(tr.content) for m in sess.build_active_messages() for tr in m.tool_results)
+    events: list[StreamEvent] = []
+    shortened = rt.trim_stale_outputs(on_event=events.append)
+    # 12 results, the 6 most recent are kept; of the 6 older ones the peer review is never trimmed.
+    assert shortened == 5
+    assert any(e.kind == "notice" and "Shortened 5" in e.text for e in events)
+
+    msgs = sess.build_active_messages()
+    results = [tr for m in msgs for tr in m.tool_results]
+    assert sum(len(tr.content) for tr in results) < before_chars * 0.75
+    assert "older output shortened" in results[0].content
+    assert results[0].content.startswith("step 0 energy")  # head kept
+    assert "step 1999 energy" in results[0].content  # tail kept
+    assert results[1].content == big_log  # peer_agents output untouched
+    assert all(tr.content == big_log for tr in results[-6:])  # recent outputs untouched
+
+    # The complete output is in a plain file the agent can read back.
+    ref = results[0].content.split("Full output: `", 1)[1].split("`", 1)[0]
+    assert Path(ref).read_text(encoding="utf-8") == big_log
+
+    # Nothing is lost on disk: reloading keeps the trim, and the archive export is untrimmed.
+    reloaded = HarnessSession.load_file(sess.session_path)
+    assert "older output shortened" in reloaded.build_active_messages()[2].tool_results[0].content
+    assert sess.render_active_transcript_markdown().count("step 1999 energy") == 12
+
+    # A second pass finds nothing worth doing, and agent-CLI sessions are left alone.
+    assert rt.trim_stale_outputs() == 0
+
+
+def test_peer_audit_never_passes_without_a_review() -> None:
+    from fermilink.harness.commands import (
+        classify_peer_audit,
+        extract_peer_verdict,
+        peer_audit_requires_remediation,
+    )
+    from fermilink.harness.tools.peer_agents import PeerRunOutcome
+    from fermilink.harness.types import ModelSpec
+
+    spec = ModelSpec(backend="api", provider="openai", model_id="gpt-5.4")
+
+    def _o(text: str = "", error: str | None = None) -> PeerRunOutcome:
+        return PeerRunOutcome(spec=spec, text=text, usage=TokenUsage(), error=error)
+
+    # No reviewer answered: inconclusive, never a pass.
+    assert classify_peer_audit([_o(error="timeout"), _o(text="  ")]) == ("inconclusive", 0, 2)
+    assert peer_audit_requires_remediation([_o(error="timeout")]) is False
+    assert classify_peer_audit([]) == ("inconclusive", 0, 0)
+    # One real PASS with one failed reviewer is reported as 1 of 2.
+    assert classify_peer_audit([_o("VERDICT: PASS\nall good"), _o(error="x")]) == ("pass", 1, 2)
+    # Any WARN/BLOCK calls for a fix-up; a review without a verdict is evaluated, not passed.
+    assert classify_peer_audit([_o("VERDICT: PASS"), _o("VERDICT: WARN\nunits")])[0] == "remediate"
+    assert classify_peer_audit([_o("The sign of the coupling term looks wrong.")])[0] == "remediate"
+
+    assert extract_peer_verdict("**VERDICT:** PASS") == "PASS"
+    assert extract_peer_verdict("Verdict - warn") == "WARN"
+    assert extract_peer_verdict("solver.py VERDICT: PASS\nOverall VERDICT: BLOCK") == "BLOCK"
+    assert extract_peer_verdict("I cannot issue VERDICT: PASS because the units differ.") is None
+    assert extract_peer_verdict("no sign error found") is None
+
+
+def test_anthropic_request_shape_follows_the_model_generation() -> None:
+    """Every reasoning level maps to a request the model accepts, with a usable output ceiling."""
+    from fermilink.harness.backends.anthropic_api import resolve_anthropic_generation_params as r
+
+    # Current models: adaptive thinking + effort; a fixed budget would be rejected.
+    for model in ("claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-opus-4-8"):
+        p = r(model, "max")
+        assert p["thinking"]["type"] == "adaptive" and "budget_tokens" not in p["thinking"]
+        assert p["output_config"] == {"effort": "max"}
+        assert p["max_tokens"] >= 32_000
+    # Thinking cannot be disabled on these; `off` becomes the lowest effort.
+    assert r("claude-opus-5-5", "off") == {"max_tokens": 64_000, "output_config": {"effort": "low"}}
+    assert r("claude-opus-4-8", "off")["thinking"] == {"type": "disabled"}
+    # 4.6 has no `xhigh`.
+    assert r("claude-sonnet-4-6", "xhigh")["output_config"] == {"effort": "high"}
+    # Older models keep a manual budget that stays below the output ceiling.
+    legacy = r("claude-haiku-4-5", "max")
+    assert legacy["thinking"]["type"] == "enabled"
+    assert 1024 <= legacy["thinking"]["budget_tokens"] < legacy["max_tokens"]
+    assert "output_config" not in legacy
+    assert "thinking" not in r("claude-haiku-4-5", "off")
+    # Unknown or non-Claude ids keep the conservative default.
+    assert r("my-gateway-model", "high") == {"max_tokens": 8_192}
+
+
+def test_anthropic_replays_reply_verbatim_and_recovers_from_rejected_signature() -> None:
+    from fermilink.harness.backends.anthropic_api import _convert_messages_for_anthropic
+    from fermilink.harness.types import ModelSpec
+
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        bodies.append(body)
+        has_thinking = any(
+            isinstance(b, dict) and b.get("type") == "thinking"
+            for m in body["messages"]
+            if isinstance(m.get("content"), list)
+            for b in m["content"]
+        )
+        if has_thinking and len(bodies) == 2:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "messages.1.content.0: Invalid `signature` in `thinking` block."}},
+            )
+
+        def ev(payload: dict) -> tuple[str, str]:
+            return payload["type"], json.dumps(payload)
+
+        return _sse_response(
+            [
+                ev({"type": "message_start", "message": {"usage": {"input_tokens": 10}}}),
+                ev({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+                ev({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "plan A"}}),
+                ev({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sigA"}}),
+                ev({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}}),
+                ev({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"command\": \"ls\"}"}}),
+                ev({"type": "content_block_start", "index": 2, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+                ev({"type": "content_block_delta", "index": 2, "delta": {"type": "signature_delta", "signature": "sigB"}}),
+                ev({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}}),
+            ]
+        )
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            backend = AnthropicApiBackend(
+                ModelSpec(backend="api", provider="anthropic", model_id="claude-opus-5-5"),
+                api_key="k",
+                http_client=client,
+            )
+            first = await backend.stream_turn(
+                system_prompt="s", messages=[ChatMessage(role="user", text="go")], tools=[]
+            )
+            # Two thinking blocks keep their own signatures and their order.
+            content = first.message.provider_content
+            assert [b["type"] for b in content] == ["thinking", "tool_use", "thinking"]
+            assert [b.get("signature") for b in content if b["type"] == "thinking"] == ["sigA", "sigB"]
+            assert content[1]["input"] == {"command": "ls"}
+            assert first.message.thinking_signature is None  # not merged into one
+
+            from fermilink.harness.types import ToolResultBlock
+
+            history = [
+                ChatMessage(role="user", text="go"),
+                first.message,
+                ChatMessage(
+                    role="tool",
+                    tool_results=[ToolResultBlock(tool_call_id="t1", name="bash", content="a.py")],
+                ),
+            ]
+            replayed = _convert_messages_for_anthropic(history)
+            assert replayed[1]["content"] == content  # verbatim
+            # A cache marker never lands on a thinking block, even if an assistant turn is last.
+            tail = _convert_messages_for_anthropic(history[:2])[-1]["content"]
+            assert "cache_control" not in tail[-1] and "cache_control" in tail[1]
+
+            # The API rejects the replayed signatures once: the blocks are dropped and it retries.
+            second = await backend.stream_turn(system_prompt="s", messages=history, tools=[])
+            assert second.message.tool_calls[0].arguments == {"command": "ls"}
+            assert len(bodies) == 3
+            retried = bodies[2]["messages"][1]["content"]
+            assert all(b["type"] != "thinking" for b in retried)
+
+    asyncio.run(_run())
+
+
+def test_turn_limits_are_reported_not_silent(tmp_path: Path, monkeypatch) -> None:
+    from fermilink.harness import loop as loop_mod
+    from fermilink.harness.types import AssistantTurnResult
+
+    # Step limit: the turn stops with a visible notice.
+    backend = _ScriptedBackend([_tool_turn(f"c{i}") for i in range(10)])
+    rt = _api_runtime(tmp_path, monkeypatch, backend, max_tool_steps=3)
+    events: list[StreamEvent] = []
+    asyncio.run(rt.run_user_turn("loop forever", on_event=events.append))
+    assert len(backend.calls) == 3
+    assert any(e.kind == "notice" and "3 tool steps" in e.text for e in events)
+
+    # Wall-clock budget for API models: checked between steps, with a 75% warning to the model.
+    clock = {"t": 0.0}
+    monkeypatch.setattr(loop_mod.time, "monotonic", lambda: clock["t"])
+
+    class _SlowBackend(_ScriptedBackend):
+        async def stream_turn(self, **kwargs):
+            clock["t"] += 40.0
+            return await super().stream_turn(**kwargs)
+
+    slow = _SlowBackend([_tool_turn(f"s{i}") for i in range(10)])
+    rt2 = _api_runtime(tmp_path, monkeypatch, slow, turn_budget_sec=100)
+    events2: list[StreamEvent] = []
+    asyncio.run(rt2.run_user_turn("long job", on_event=events2.append))
+    assert any(e.kind == "notice" and "wall-clock budget" in e.text for e in events2)
+    assert len(slow.calls) == 3  # 40s, 80s, 120s -> stopped before a 4th step
+    tool_texts = [tr.content for m in rt2.session.build_active_messages() for tr in m.tool_results]
+    assert any("Time budget notice" in t for t in tool_texts)
+
+    # Output cut-off: the user is told and the model is asked to continue.
+    cut = AssistantTurnResult(
+        message=ChatMessage(role="assistant", text="def f():", usage=TokenUsage()),
+        usage=TokenUsage(),
+        stop_reason="max_tokens",
+    )
+    cut_backend = _ScriptedBackend([cut])
+    rt3 = _api_runtime(tmp_path, monkeypatch, cut_backend)
+    events3: list[StreamEvent] = []
+    reply = asyncio.run(rt3.run_user_turn("write a long file", on_event=events3.append))
+    assert reply is not None and reply.text == "done"
+    assert any(e.kind == "notice" and "cut off" in e.text for e in events3)
+    assert any("cut off by the output-token limit" in m.text for m in rt3.session.build_active_messages())
+
+
+def test_footer_shows_dollars_only_for_api_usage(tmp_path: Path, monkeypatch) -> None:
+    from fermilink.harness.types import ModelSpec
+
+    rt = _api_runtime(tmp_path, monkeypatch, _ScriptedBackend([]))
+    rt.session.append_message(
+        ChatMessage(role="assistant", text="a", usage=TokenUsage(input_tokens=10, cost_usd=0.25))
+    )
+    assert "$0.250" in rt.format_footer_lines(width=120)[1]
+
+    cli_rt = _api_runtime(tmp_path, monkeypatch, _ScriptedBackend([]))
+    cli_rt.config.master = ModelSpec(backend="harness", provider="codex", model_id="default")
+    cli_rt.session.append_message(
+        ChatMessage(
+            role="assistant",
+            text="a",
+            usage=TokenUsage(input_tokens=10, cost_usd=1.29, is_harness_or_sub=True),
+        )
+    )
+    line2 = cli_rt.format_footer_lines(width=120)[1]
+    assert "$" not in line2 and "harness::codex" in line2
+    # An API-billed peer still shows its cost; an agent-CLI peer does not.
+    cli_rt.session.record_peer_usage(
+        spec_id="harness::claude", usage=TokenUsage(cost_usd=0.5, is_harness_or_sub=True)
+    )
+    assert "$" not in cli_rt.format_footer_lines(width=120)[1]
+    cli_rt.session.record_peer_usage(spec_id="openai/gpt-5.4", usage=TokenUsage(cost_usd=0.04))
+    assert "peers $0.040" in cli_rt.format_footer_lines(width=120)[1]
+
+
+# ---------------------------------------------------------------------------
+# `job_wait` outcome reporting: PID exit status, SLURM without accounting, log tails.
+# Hermetic: scheduler commands are answered by `FakeSlurm`, PID cases use short-lived
+# local processes, and all paths live under `tmp_path`.
+# ---------------------------------------------------------------------------
+
+
+pytestmark = pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None or shutil.which("ps") is None,
+    reason="needs POSIX process tools",
+)
+
+# Above the largest PID Linux can assign, so it never names a real process.
+NEVER_A_PID = 4_200_000
+FAST = {"poll_interval_sec": 0.2, "max_wait_sec": 20.0}
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FERMILINK_HOME", str(tmp_path / ".fermilink"))
+    monkeypatch.delenv("FERMILINK_SESSION_FILE", raising=False)
+    monkeypatch.setattr(jw, "PID_EXIT_FILE_GRACE_SECONDS", 0.3)
+
+
+def _session(tmp_path: Path) -> HarnessSession:
+    return HarnessSession.create_new(tmp_path, sessions_root=tmp_path / "sessions")
+
+
+def _wait(
+    arguments: dict[str, Any],
+    tmp_path: Path,
+    session: HarnessSession | None = None,
+) -> tuple[ToolResultBlock, dict[str, Any]]:
+    ctx = ToolContext(cwd=tmp_path, session=session)
+    result = asyncio.run(jw.JobWaitTool().execute({**FAST, **arguments}, ctx))
+    return result, json.loads(result.content)
+
+
+def _job(payload: dict[str, Any], key: str, value: Any) -> dict[str, Any]:
+    return next(job for job in payload["jobs"] if job.get(key) == value)
+
+
+def _launch_with_recipe(command: str, cwd: Path) -> int:
+    """Start `command` with the advertised launch recipe; returns the wrapper PID."""
+    line = jw.EXIT_FILE_LAUNCH_RECIPE.replace("<command>", command)
+    out = subprocess.run(
+        ["bash", "-c", line],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+    return int(out.stdout.strip())
+
+
+def _launch_detached(command: str, cwd: Path) -> int:
+    """Start a detached job that writes no exit file; it is not our child process."""
+    out = subprocess.run(
+        ["bash", "-c", f"nohup bash -c '{command}' > /dev/null 2>&1 & echo $!"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+    return int(out.stdout.strip())
+
+
+def _kill_tree(pid: int) -> None:
+    table = jw._read_process_table()
+    for child, (parent, _cpu) in table.items():
+        if parent == pid:
+            _kill_tree(child)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _wait_until_gone(pid: int, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while jw.pid_is_alive(pid):
+        assert time.monotonic() < deadline, f"PID {pid} did not exit"
+        time.sleep(0.05)
+
+
+# ---------------------------------------------------------------------------
+# Defect 1: PID outcomes
+# ---------------------------------------------------------------------------
+
+
+def test_recipe_exit_zero_is_verified_completed(tmp_path: Path) -> None:
+    sess = _session(tmp_path)
+    pid = _launch_with_recipe("sleep 0.4", tmp_path)
+
+    res, payload = _wait({"pids": [pid], "exit_files": ["run.exit"]}, tmp_path, sess)
+
+    assert res.is_error is False
+    assert payload["wake_reason"] == "all_completed"
+    assert payload["completed_pids"] == [pid]
+    assert payload["failed_pids"] == [] and payload["unverified_pids"] == []
+    job = _job(payload, "pid", pid)
+    assert job["state"] == "COMPLETED"
+    assert job["exit_code"] == 0
+    assert job["exit_status_source"] == "exit_file"
+    assert job["exit_file"] == str((tmp_path / "run.exit").resolve())
+    assert sess.tracked_jobs[f"pid:{pid}"].state == "COMPLETED"
+    assert res.details == payload
+
+
+def test_recipe_nonzero_exit_is_failed_with_code(tmp_path: Path) -> None:
+    sess = _session(tmp_path)
+    pid = _launch_with_recipe('sleep 0.4; sh -c "exit 3"', tmp_path)
+
+    res, payload = _wait({"pids": [pid], "exit_files": ["run.exit"]}, tmp_path, sess)
+
+    assert res.is_error is True
+    assert payload["wake_reason"] == "pid_failed"
+    assert payload["completed_pids"] == []
+    assert payload["failed_pids"] == [{"pid": pid, "exit_code": 3}]
+    job = _job(payload, "pid", pid)
+    assert job["state"] == "FAILED"
+    assert "exit code 3" in job["message"]
+    assert sess.tracked_jobs[f"pid:{pid}"].state == "FAILED"
+
+
+def test_exited_pid_without_exit_status_is_never_completed(tmp_path: Path) -> None:
+    sess = _session(tmp_path)
+    # A crashing job launched without the recipe: nothing records its exit status.
+    pid = _launch_detached('sleep 1; sh -c "exit 9"', tmp_path)
+
+    res, payload = _wait({"pids": [pid]}, tmp_path, sess)
+
+    assert res.is_error is False
+    assert payload["wake_reason"] == "all_finished_unverified"
+    assert payload["completed_pids"] == []
+    assert payload["unverified_pids"] == [{"pid": pid, "state": "EXITED"}]
+    job = _job(payload, "pid", pid)
+    assert job["state"] == "EXITED"
+    assert "exit status is unknown" in job["message"]
+    assert "log" in job["message"]
+    assert "NOT verified" in payload["summary"]
+    assert sess.tracked_jobs[f"pid:{pid}"].state == "EXITED"
+
+
+def test_pid_that_never_existed_is_not_found(tmp_path: Path) -> None:
+    sess = _session(tmp_path)
+
+    res, payload = _wait({"pids": [NEVER_A_PID]}, tmp_path, sess)
+
+    assert res.is_error is False
+    assert payload["wake_reason"] == "all_finished_unverified"
+    assert payload["elapsed_sec"] < 2.0
+    assert payload["completed_pids"] == []
+    assert payload["unverified_pids"] == [{"pid": NEVER_A_PID, "state": "NOT_FOUND"}]
+    job = _job(payload, "pid", NEVER_A_PID)
+    assert "not running when the wait began" in job["message"]
+    assert "PID may be wrong" in job["message"]
+    assert sess.tracked_jobs[f"pid:{NEVER_A_PID}"].state == "NOT_FOUND"
+
+
+@pytest.mark.parametrize(
+    ("command", "state", "wake_reason", "is_error"),
+    [
+        ("true", "COMPLETED", "all_completed", False),
+        ('sh -c "exit 4"', "FAILED", "pid_failed", True),
+    ],
+)
+def test_job_that_finished_before_the_wait_uses_its_exit_file(
+    tmp_path: Path, command: str, state: str, wake_reason: str, is_error: bool
+) -> None:
+    pid = _launch_with_recipe(command, tmp_path)
+    _wait_until_gone(pid)
+
+    res, payload = _wait({"pids": [pid], "exit_files": ["run.exit"]}, tmp_path)
+
+    assert payload["wake_reason"] == wake_reason
+    assert res.is_error is is_error
+    job = _job(payload, "pid", pid)
+    assert job["state"] == state
+    assert "already gone when the wait began" in job["message"]
+
+
+def test_killed_wrapper_leaves_status_unknown_and_killed_command_fails(
+    tmp_path: Path,
+) -> None:
+    async def _kill_later(pid: int) -> None:
+        await asyncio.sleep(0.4)
+        os.kill(pid, signal.SIGKILL)
+
+    async def _run(victim_of: str) -> dict[str, Any]:
+        workdir = tmp_path / victim_of
+        workdir.mkdir()
+        wrapper = _launch_with_recipe("sleep 30", workdir)
+        deadline = time.monotonic() + 10.0
+        while True:
+            children = [
+                child
+                for child, (parent, _cpu) in jw._read_process_table().items()
+                if parent == wrapper
+            ]
+            if children:
+                break
+            assert time.monotonic() < deadline, "wrapper never started its command"
+            await asyncio.sleep(0.05)
+        victim = wrapper if victim_of == "wrapper" else children[0]
+        killer = asyncio.create_task(_kill_later(victim))
+        try:
+            result = await jw.JobWaitTool().execute(
+                {**FAST, "pids": [wrapper], "exit_files": ["run.exit"]},
+                ToolContext(cwd=workdir),
+            )
+            await killer
+        finally:
+            for pid in (wrapper, *children):
+                _kill_tree(pid)
+        return {**json.loads(result.content), "is_error": result.is_error}
+
+    # The wrapper itself is killed: no exit file is ever written.
+    lost = asyncio.run(_run("wrapper"))
+    assert lost["wake_reason"] == "all_finished_unverified"
+    assert lost["jobs"][0]["state"] == "EXITED"
+    assert lost["completed_pids"] == []
+    assert lost["is_error"] is False
+
+    # Only the command is killed: the wrapper records 128+9.
+    killed = asyncio.run(_run("command"))
+    assert killed["wake_reason"] == "pid_failed"
+    assert killed["jobs"][0]["state"] == "FAILED"
+    assert killed["jobs"][0]["exit_code"] == 137
+    assert "signal 9" in killed["jobs"][0]["message"]
+    assert killed["is_error"] is True
+
+
+def test_stale_exit_file_from_an_earlier_run_is_not_trusted(tmp_path: Path) -> None:
+    (tmp_path / "run.exit").write_text("0\n", encoding="utf-8")
+    pid = _launch_detached("sleep 1", tmp_path)
+
+    res, payload = _wait({"pids": [pid], "exit_files": ["run.exit"]}, tmp_path)
+
+    assert payload["wake_reason"] == "all_finished_unverified"
+    job = _job(payload, "pid", pid)
+    assert job["state"] == "EXITED"
+    assert "left over from an earlier run" in job["message"]
+    assert res.is_error is False
+
+    # The same leftover file is trusted again once the new run rewrites it.
+    (tmp_path / "run.exit").write_text("17\n", encoding="utf-8")
+    pid = _launch_with_recipe("sleep 0.5", tmp_path)
+    _res, payload = _wait({"pids": [pid], "exit_files": ["run.exit"]}, tmp_path)
+    assert payload["wake_reason"] == "all_completed"
+    assert _job(payload, "pid", pid)["exit_code"] == 0
+
+
+def test_exit_file_gets_a_grace_period_to_appear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(jw, "PID_EXIT_FILE_GRACE_SECONDS", 5.0)
+    pid = _launch_detached("sleep 0.3", tmp_path)
+    # The status file is written by something else, well after the PID is gone.
+    _launch_detached("sleep 1.0; echo 0 > late.tmp; mv late.tmp late.exit", tmp_path)
+
+    _res, payload = _wait({"pids": [pid], "exit_files": ["late.exit"]}, tmp_path)
+
+    assert payload["wake_reason"] == "all_completed"
+    assert _job(payload, "pid", pid)["exit_status_source"] == "exit_file"
+
+    monkeypatch.setattr(jw, "PID_EXIT_FILE_GRACE_SECONDS", 0.0)
+    pid = _launch_detached("sleep 0.3", tmp_path)
+    _res, payload = _wait({"pids": [pid], "exit_files": ["never.exit"]}, tmp_path)
+    job = _job(payload, "pid", pid)
+    assert payload["wake_reason"] == "all_finished_unverified"
+    assert "never.exit is missing or does not contain an integer" in job["message"]
+
+
+def test_exit_files_pair_with_pids_by_index(tmp_path: Path) -> None:
+    (tmp_path / "a.exit").write_text("0\n", encoding="utf-8")
+    (tmp_path / "b.exit").write_text("not a number\n", encoding="utf-8")
+    (tmp_path / "c.exit").write_text("2\n", encoding="utf-8")
+    first, second, third = NEVER_A_PID, NEVER_A_PID + 1, NEVER_A_PID + 2
+
+    # Shorter list: PIDs without an entry have an unknown exit status.
+    _res, payload = _wait(
+        {"pids": [first, second, third], "exit_files": ["a.exit", "b.exit"]},
+        tmp_path,
+    )
+    assert payload["wake_reason"] == "all_finished_unverified"
+    assert payload["completed_pids"] == [first]
+    assert payload["unverified_pids"] == [
+        {"pid": second, "state": "NOT_FOUND"},
+        {"pid": third, "state": "NOT_FOUND"},
+    ]
+    assert "exit_file" not in _job(payload, "pid", third)
+
+    # A skipped non-positive PID and an empty entry keep the pairing aligned.
+    res, payload = _wait(
+        {"pids": [0, first, second], "exit_files": ["a.exit", "", "c.exit"]},
+        tmp_path,
+    )
+    assert res.is_error is True
+    assert payload["failed_pids"] == [{"pid": second, "exit_code": 2}]
+    assert payload["unverified_pids"] == [{"pid": first, "state": "NOT_FOUND"}]
+
+
+def test_direct_child_exit_status_is_verified_without_exit_file(
+    tmp_path: Path,
+) -> None:
+    def _child(code: str) -> subprocess.Popen[bytes]:
+        return subprocess.Popen([sys.executable, "-c", code])
+
+    ok = _child("import time; time.sleep(0.3)")
+    _res, payload = _wait({"pids": [ok.pid]}, tmp_path)
+    ok.wait(timeout=5)
+    assert payload["wake_reason"] == "all_completed"
+    assert _job(payload, "pid", ok.pid)["exit_status_source"] == "waitpid"
+
+    bad = _child("import sys, time; time.sleep(0.3); sys.exit(5)")
+    res, payload = _wait({"pids": [bad.pid]}, tmp_path)
+    bad.wait(timeout=5)
+    assert res.is_error is True
+    assert payload["wake_reason"] == "pid_failed"
+    assert payload["failed_pids"] == [{"pid": bad.pid, "exit_code": 5}]
+
+
+def test_wake_on_any_distinguishes_verified_from_unverified(tmp_path: Path) -> None:
+    (tmp_path / "ok.exit").write_text("0\n", encoding="utf-8")
+    runner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        _res, payload = _wait(
+            {
+                "pids": [NEVER_A_PID, runner.pid],
+                "exit_files": ["ok.exit"],
+                "wake_on": "any",
+            },
+            tmp_path,
+        )
+        assert payload["wake_reason"] == "any_completed"
+        assert payload["alive_pids"] == [runner.pid]
+        assert _job(payload, "pid", runner.pid)["state"] == "RUNNING"
+
+        _res, payload = _wait(
+            {"pids": [NEVER_A_PID, runner.pid], "wake_on": "any"}, tmp_path
+        )
+        assert payload["wake_reason"] == "any_finished_unverified"
+    finally:
+        runner.kill()
+        runner.wait(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# Defect 1: stall detection
+# ---------------------------------------------------------------------------
+
+
+def test_stall_detection_counts_descendant_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    wrapper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    child, grandchild = NEVER_A_PID, NEVER_A_PID + 1
+    tables = iter(
+        [
+            # The wrapper itself never uses CPU; only its descendants do.
+            {wrapper.pid: (1, 0.0), child: (wrapper.pid, 5.0)},
+            {
+                wrapper.pid: (1, 0.0),
+                child: (wrapper.pid, 9.0),
+                grandchild: (child, 3.0),
+                NEVER_A_PID + 2: (1, 999.0),
+            },
+            {
+                wrapper.pid: (1, 0.0),
+                child: (wrapper.pid, 9.0),
+                grandchild: (child, 3.0),
+            },
+            # A descendant exits: the total drops, which is still activity.
+            {wrapper.pid: (1, 0.0), child: (wrapper.pid, 9.0)},
+            {wrapper.pid: (1, 0.0), child: (wrapper.pid, 9.0)},
+            {wrapper.pid: (1, 0.0), child: (wrapper.pid, 9.0)},
+        ]
+    )
+    monkeypatch.setattr(jw, "_read_process_table", lambda: next(tables))
+    try:
+        alive, monitors, dead, _codes = jw._initialize_pid_monitors(
+            [wrapper.pid], now_monotonic=0.0
+        )
+        assert (alive, dead) == ([wrapper.pid], [])
+        assert monitors[wrapper.pid].last_cpu_seconds == 5.0
+
+        def refresh(now: float, stall: float = 60.0) -> list[tuple[str, int]]:
+            nonlocal monitors
+            _alive, next_monitors, issues, _codes = jw._refresh_pid_monitors(
+                [wrapper.pid], monitors, now_monotonic=now, stall_seconds=stall
+            )
+            monitors = next_monitors or monitors
+            return issues
+
+        assert refresh(100.0) == []
+        assert monitors[wrapper.pid].last_cpu_seconds == 12.0
+        # 59 s without progress is fine; `stall_sec=0` never reports a stall.
+        assert refresh(159.0) == []
+        assert refresh(200.0) == []
+        assert monitors[wrapper.pid].last_cpu_seconds == 9.0
+        assert refresh(100_000.0, stall=0.0) == []
+        assert refresh(100_000.0) == [("stalled", wrapper.pid)]
+    finally:
+        wrapper.kill()
+        wrapper.wait(timeout=5)
+
+
+def test_process_table_sums_a_real_wrapper_and_its_child(tmp_path: Path) -> None:
+    script = tmp_path / "burn.py"
+    script.write_text(
+        "import time\n"
+        "while time.process_time() < 1.5:\n"
+        "    pass\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    wrapper = subprocess.Popen(["bash", "-c", f'"{sys.executable}" "{script}"; true'])
+    try:
+        deadline = time.monotonic() + 30.0
+        while True:
+            table = jw._read_process_table()
+            tree_cpu = jw._tree_cpu_seconds(wrapper.pid, table) or 0.0
+            if tree_cpu >= 1.0:
+                break
+            assert time.monotonic() < deadline, "descendant CPU never showed up"
+            time.sleep(0.1)
+        own_cpu = table[wrapper.pid][1] or 0.0
+        assert own_cpu < 1.0 <= tree_cpu
+        assert table[os.getpid()][0] == os.getppid()
+        assert jw._tree_cpu_seconds(NEVER_A_PID, table) is None
+    finally:
+        _kill_tree(wrapper.pid)
+        wrapper.wait(timeout=5)
+
+
+def test_stall_sec_zero_disables_and_absent_keeps_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[float] = []
+    real_refresh = jw._refresh_pid_monitors
+
+    def _spy(pid_numbers, monitors, *, now_monotonic, stall_seconds):
+        seen.append(stall_seconds)
+        return real_refresh(
+            pid_numbers,
+            monitors,
+            now_monotonic=now_monotonic,
+            stall_seconds=stall_seconds,
+        )
+
+    monkeypatch.setattr(jw, "_refresh_pid_monitors", _spy)
+    runner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        for extra, expected in (
+            ({"stall_sec": 0}, 0.0),
+            ({}, 1800.0),
+            ({"stall_sec": 45}, 45.0),
+        ):
+            seen.clear()
+            _res, payload = _wait(
+                {"pids": [runner.pid], "max_wait_sec": 0.5, **extra}, tmp_path
+            )
+            assert payload["wake_reason"] == "max_wait_reached"
+            assert seen and set(seen) == {expected}
+    finally:
+        runner.kill()
+        runner.wait(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# Defect 2: SLURM without accounting
+# ---------------------------------------------------------------------------
+
+INVALID_JOB = jw._SlurmCmd(
+    "failed", "", "slurm_load_jobs error: Invalid job id specified\n"
+)
+ACCOUNTING_DISABLED = jw._SlurmCmd(
+    "failed", "", "Slurm accounting storage is disabled\n"
+)
+CONTROLLER_DOWN = jw._SlurmCmd(
+    "failed",
+    "",
+    "slurm_load_jobs error: Unable to contact slurm controller (connect failure)\n",
+)
+EXIT_CODES = {"COMPLETED": "0:0", "FAILED": "2:0", "TIMEOUT": "0:15"}
+
+
+class FakeSlurm:
+    """Canned `sacct` / `squeue` / `scontrol` answers for one `job_wait` call.
+
+    `timelines[job_id]` lists what the controller reports on successive polls:
+    a state name, `None` (job unknown to the controller), or `"DOWN"`
+    (controller unreachable). The last entry repeats.
+    """
+
+    def __init__(
+        self,
+        out_dir: Path,
+        timelines: dict[str, list[str | None]],
+        *,
+        accounting: str = "disabled",
+        min_job_age: int | None = 300,
+    ) -> None:
+        self.out_dir = out_dir
+        self.timelines = timelines
+        self.accounting = accounting  # "disabled" | "missing" | "enabled"
+        self.min_job_age = min_job_age
+        self.calls: list[tuple[str, ...]] = []
+        self._polls: dict[str, int] = {}
+        self._probed = False
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> FakeSlurm:
+        monkeypatch.setattr(jw, "_run_slurm_command", self)
+        monkeypatch.setattr(jw, "slurm_wait_tools_available", lambda: True)
+        return self
+
+    def count(self, name: str) -> int:
+        return sum(1 for call in self.calls if call[0] == name)
+
+    def _state(self, job_id: str, *, next_poll: bool) -> str | None:
+        if next_poll:
+            self._polls[job_id] = self._polls.get(job_id, 0) + 1
+        timeline = self.timelines.get(job_id, [None])
+        return timeline[min(max(self._polls.get(job_id, 0), 1), len(timeline)) - 1]
+
+    def stdout_path(self, job_id: str) -> str:
+        return str(self.out_dir / f"slurm-{job_id}.out")
+
+    def stderr_path(self, job_id: str) -> str:
+        return str(self.out_dir / f"slurm-{job_id}.err")
+
+    def __call__(self, name: str, args: list[str]) -> jw._SlurmCmd:
+        self.calls.append((name, *args))
+        if name == "scontrol" and args[:2] == ["show", "config"]:
+            if self.min_job_age is None:
+                return CONTROLLER_DOWN
+            return jw._SlurmCmd(
+                "ok",
+                "Configuration data as of 2026-01-01T00:00:00\n"
+                "AccountingStorageType   = accounting_storage/none\n"
+                f"MinJobAge               = {self.min_job_age} sec\n"
+                "SLURM_VERSION           = 22.05.9\n",
+            )
+        job_id = args[-1] if name != "squeue" else args[args.index("-j") + 1]
+        if name == "sacct":
+            if self.accounting == "missing":
+                return jw._SlurmCmd("missing")
+            if self.accounting == "disabled":
+                return ACCOUNTING_DISABLED
+            # The first `sacct` call of a wait is the accounting probe, not a poll.
+            state = self._state(job_id, next_poll=self._probed)
+            self._probed = True
+            if state is None:
+                return jw._SlurmCmd("ok", "")
+            code = EXIT_CODES.get(state, "0:0")
+            return jw._SlurmCmd(
+                "ok", f"{job_id}|{state}|{code}\n{job_id}.batch|{state}|{code}\n"
+            )
+        # With accounting enabled `sacct` leads each poll; otherwise `squeue` does.
+        leads_poll = name == "squeue" and self.accounting != "enabled"
+        state = self._state(job_id, next_poll=leads_poll)
+        if state == "DOWN":
+            return CONTROLLER_DOWN
+        if state is None:
+            return INVALID_JOB
+        if name == "squeue":
+            return jw._SlurmCmd("ok", f"{state}\n")
+        return jw._SlurmCmd(
+            "ok",
+            f"JobId={job_id} JobName=fl-test UserId=user(1000) JobState={state} "
+            f"Reason=None Requeue=1 Restarts=0 BatchFlag=1 "
+            f"ExitCode={EXIT_CODES.get(state, '0:0')} DerivedExitCode=0:0 "
+            f"RunTime=00:00:05 Command={self.out_dir}/job.sh WorkDir={self.out_dir} "
+            f"StdErr={self.stderr_path(job_id)} StdIn=/dev/null "
+            f"StdOut={self.stdout_path(job_id)} Power=\n",
+        )
+
+
+def test_no_accounting_probes_sacct_once_and_reports_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeSlurm(tmp_path, {"101": ["PENDING", "RUNNING", "COMPLETED"]})
+    fake.install(monkeypatch)
+    sess = _session(tmp_path)
+
+    res, payload = _wait({"slurm_jobs": ["101"]}, tmp_path, sess)
+
+    assert res.is_error is False
+    assert payload["wake_reason"] == "all_completed"
+    assert payload["completed_slurm_jobs"] == ["101"]
+    job = _job(payload, "job_id", "101")
+    assert job["state"] == "COMPLETED"
+    assert job["exit_code"] == "0:0"
+    assert job["stdout"] == fake.stdout_path("101")
+    assert job["stderr"] == fake.stderr_path("101")
+    assert sess.tracked_jobs["slurm:101"].state == "COMPLETED"
+    # Accounting is detected once; `sacct` is not called again during the wait.
+    assert fake.count("sacct") == 1
+    assert fake.count("squeue") == 3
+
+
+@pytest.mark.parametrize(
+    "final_state",
+    ["FAILED", "TIMEOUT", "CANCELLED", "OUT_OF_MEMORY", "NODE_FAIL", "PREEMPTED"],
+)
+def test_no_accounting_reports_each_failure_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, final_state: str
+) -> None:
+    fake = FakeSlurm(tmp_path, {"102": ["RUNNING", final_state]}).install(monkeypatch)
+    sess = _session(tmp_path)
+
+    res, payload = _wait({"slurm_jobs": ["102"]}, tmp_path, sess)
+
+    assert res.is_error is True
+    assert payload["wake_reason"] == "slurm_failed"
+    assert payload["completed_slurm_jobs"] == []
+    assert payload["failed_slurm_jobs"] == [{"job_id": "102", "state": final_state}]
+    job = _job(payload, "job_id", "102")
+    assert job["exit_code"] == EXIT_CODES.get(final_state, "0:0")
+    assert fake.stdout_path("102") in job["message"]
+    assert sess.tracked_jobs["slurm:102"].state == final_state
+
+
+def test_job_that_leaves_the_queue_is_left_queue_not_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeSlurm(tmp_path, {"103": ["RUNNING", "RUNNING", None]})
+    fake.install(monkeypatch)
+    sess = _session(tmp_path)
+
+    res, payload = _wait({"slurm_jobs": ["103"]}, tmp_path, sess)
+
+    assert res.is_error is False
+    assert payload["wake_reason"] == "all_finished_unverified"
+    assert payload["completed_slurm_jobs"] == []
+    assert payload["failed_slurm_jobs"] == [] and payload["slurm_issues"] == []
+    assert payload["unverified_slurm_jobs"] == [
+        {"job_id": "103", "state": "LEFT_QUEUE"}
+    ]
+    job = _job(payload, "job_id", "103")
+    assert job["state"] == "LEFT_QUEUE"
+    assert job["last_seen_state"] == "RUNNING"
+    assert job["stdout"] == fake.stdout_path("103")
+    assert "accounting is disabled" in job["message"]
+    assert "Last seen state: RUNNING" in job["message"]
+    assert fake.stdout_path("103") in job["message"]
+    assert fake.stderr_path("103") in job["message"]
+    tracked = sess.tracked_jobs["slurm:103"]
+    assert tracked.state == "LEFT_QUEUE"
+    assert tracked.log_path == fake.stdout_path("103")
+    assert sess.active_jobs_summary() == []
+
+
+def test_job_never_visible_returns_left_queue_on_the_first_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeSlurm(tmp_path, {}, accounting="missing").install(monkeypatch)
+
+    res, payload = _wait({"slurm_jobs": ["999"], "poll_interval_sec": 30.0}, tmp_path)
+
+    assert res.is_error is False
+    assert payload["wake_reason"] == "all_finished_unverified"
+    assert payload["elapsed_sec"] < 5.0
+    job = _job(payload, "job_id", "999")
+    assert job["state"] == "LEFT_QUEUE"
+    assert "last_seen_state" not in job
+    assert "never visible during this wait" in job["message"]
+    assert "MinJobAge=300s" in job["message"]
+    assert "job ID may be wrong" in job["message"]
+
+
+@pytest.mark.parametrize(
+    ("final_state", "wake_reason", "is_error"),
+    [("COMPLETED", "all_completed", False), ("TIMEOUT", "slurm_failed", True)],
+)
+def test_final_state_from_an_earlier_wait_is_reused_from_the_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    final_state: str,
+    wake_reason: str,
+    is_error: bool,
+) -> None:
+    sess = _session(tmp_path)
+    FakeSlurm(tmp_path, {"104": ["RUNNING", final_state]}).install(monkeypatch)
+    _wait({"slurm_jobs": ["104"]}, tmp_path, sess)
+
+    # Later, in a reloaded session, the controller has forgotten the job.
+    reloaded = HarnessSession.load_file(sess.session_path)
+    assert reloaded.tracked_jobs["slurm:104"].state == final_state
+    FakeSlurm(tmp_path, {"104": [None]}).install(monkeypatch)
+    res, payload = _wait({"slurm_jobs": ["104"]}, tmp_path, reloaded)
+
+    assert payload["wake_reason"] == wake_reason
+    assert res.is_error is is_error
+    job = _job(payload, "job_id", "104")
+    assert job["state"] == final_state
+    assert job["source"] == "session_ledger"
+    assert payload["unverified_slurm_jobs"] == []
+    assert reloaded.tracked_jobs["slurm:104"].state == final_state
+
+
+def test_earlier_wait_supplies_last_state_and_output_path_for_left_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sess = _session(tmp_path)
+    fake = FakeSlurm(tmp_path, {"105": ["RUNNING"]}).install(monkeypatch)
+    _res, first = _wait({"slurm_jobs": ["105"], "max_wait_sec": 0.5}, tmp_path, sess)
+    assert first["wake_reason"] == "max_wait_reached"
+    assert first["pending_slurm_jobs"] == ["105"]
+    assert _job(first, "job_id", "105")["state"] == "RUNNING"
+
+    FakeSlurm(tmp_path, {"105": [None]}).install(monkeypatch)
+    _res, second = _wait({"slurm_jobs": ["105"]}, tmp_path, sess)
+
+    job = _job(second, "job_id", "105")
+    assert job["state"] == "LEFT_QUEUE"
+    assert job["last_seen_state"] == "RUNNING"
+    assert job["log_path"] == fake.stdout_path("105")
+    assert fake.stdout_path("105") in job["message"]
+
+
+def test_unreachable_controller_is_a_distinct_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeSlurm(tmp_path, {"106": ["RUNNING", "DOWN"]}).install(monkeypatch)
+    sess = _session(tmp_path)
+
+    res, payload = _wait({"slurm_jobs": ["106"]}, tmp_path, sess)
+
+    assert res.is_error is True
+    assert payload["wake_reason"] == "slurm_unqueryable"
+    assert payload["slurm_issues"] == [{"status": "unqueryable", "job_id": "106"}]
+    assert payload["unverified_slurm_jobs"] == []
+    job = _job(payload, "job_id", "106")
+    assert job["state"] == "UNQUERYABLE"
+    assert "Unable to contact slurm controller" in job["detail"]
+    assert "may still be queued or running" in job["message"]
+    assert sess.tracked_jobs["slurm:106"].state == "UNQUERYABLE"
+    # One good poll, then the configured number of consecutive failures.
+    assert fake.count("squeue") == 1 + jw.SLURM_UNKNOWN_CONSECUTIVE_LIMIT
+
+
+def test_brief_controller_outage_is_ridden_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeSlurm(
+        tmp_path, {"107": ["RUNNING", "DOWN", "DOWN", "RUNNING", "COMPLETED"]}
+    ).install(monkeypatch)
+
+    res, payload = _wait({"slurm_jobs": ["107"]}, tmp_path)
+
+    assert res.is_error is False
+    assert payload["wake_reason"] == "all_completed"
+
+
+@pytest.mark.parametrize(
+    ("accounting", "min_job_age", "requested", "effective"),
+    [
+        ("disabled", 300, 600.0, 150.0),
+        ("missing", 300, 600.0, 150.0),
+        ("disabled", 300, 60.0, 60.0),
+        ("disabled", None, 600.0, jw.SLURM_NO_ACCOUNTING_FALLBACK_POLL_SECONDS),
+        ("disabled", 0, 600.0, 600.0),
+        ("enabled", 300, 600.0, 600.0),
+    ],
+)
+def test_poll_interval_is_capped_only_without_accounting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    accounting: str,
+    min_job_age: int | None,
+    requested: float,
+    effective: float,
+) -> None:
+    FakeSlurm(
+        tmp_path, {"108": ["COMPLETED"]}, accounting=accounting, min_job_age=min_job_age
+    ).install(monkeypatch)
+
+    _res, payload = _wait(
+        {"slurm_jobs": ["108"], "poll_interval_sec": requested}, tmp_path
+    )
+
+    assert payload["wake_reason"] == "all_completed"
+    assert payload["poll_interval_sec"] == effective
+    if effective < requested:
+        (note,) = payload["notes"]
+        assert f"shortened from {requested:g}s to {effective:g}s" in note
+        assert ("MinJobAge=300s" in note) is (min_job_age == 300)
+    else:
+        assert "notes" not in payload
+
+
+def test_capped_interval_is_what_the_wait_actually_sleeps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeSlurm(tmp_path, {"109": ["RUNNING", "COMPLETED"]}, min_job_age=1).install(
+        monkeypatch
+    )
+
+    _res, payload = _wait({"slurm_jobs": ["109"], "poll_interval_sec": 120.0}, tmp_path)
+
+    assert payload["wake_reason"] == "all_completed"
+    assert payload["poll_interval_sec"] == 0.5
+    assert payload["elapsed_sec"] < 10.0
+
+
+def test_with_accounting_sacct_gives_state_and_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeSlurm(
+        tmp_path, {"110": ["RUNNING", "RUNNING", "FAILED"]}, accounting="enabled"
+    ).install(monkeypatch)
+
+    res, payload = _wait({"slurm_jobs": ["110"]}, tmp_path)
+
+    assert res.is_error is True
+    assert payload["wake_reason"] == "slurm_failed"
+    job = _job(payload, "job_id", "110")
+    assert job["exit_code"] == "2:0"
+    assert job["stdout"] == fake.stdout_path("110")
+    assert "notes" not in payload
+    # The probe plus one `sacct` per poll; output paths are fetched only once.
+    assert fake.count("sacct") == 4
+    assert fake.count("squeue") == 0
+    assert fake.count("scontrol") == 1
+
+
+def test_with_accounting_an_unknown_job_id_is_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeSlurm(tmp_path, {}, accounting="enabled").install(monkeypatch)
+    sess = _session(tmp_path)
+
+    res, payload = _wait(
+        {"slurm_jobs": ["424242"], "poll_interval_sec": 30.0}, tmp_path, sess
+    )
+
+    assert res.is_error is True
+    assert payload["wake_reason"] == "slurm_not_found"
+    assert payload["elapsed_sec"] < 5.0
+    assert payload["slurm_issues"] == [{"status": "not_found", "job_id": "424242"}]
+    job = _job(payload, "job_id", "424242")
+    assert job["state"] == "NOT_FOUND"
+    assert "job ID is probably wrong" in job["message"]
+    assert sess.tracked_jobs["slurm:424242"].state == "NOT_FOUND"
+
+
+def test_mixed_jobs_are_all_completed_only_when_every_one_is_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "ok.exit").write_text("0\n", encoding="utf-8")
+    FakeSlurm(
+        tmp_path, {"111": ["RUNNING", "COMPLETED"], "112": ["RUNNING", None]}
+    ).install(monkeypatch)
+
+    _res, payload = _wait(
+        {"slurm_jobs": ["111"], "pids": [NEVER_A_PID], "exit_files": ["ok.exit"]},
+        tmp_path,
+    )
+    assert payload["wake_reason"] == "all_completed"
+    assert [job["state"] for job in payload["jobs"]] == ["COMPLETED", "COMPLETED"]
+
+    FakeSlurm(
+        tmp_path, {"111": ["RUNNING", "COMPLETED"], "112": ["RUNNING", None]}
+    ).install(monkeypatch)
+    res, payload = _wait({"slurm_jobs": ["111", "112"]}, tmp_path)
+    assert res.is_error is False
+    assert payload["wake_reason"] == "all_finished_unverified"
+    assert payload["completed_slurm_jobs"] == ["111"]
+    assert [job["state"] for job in payload["jobs"]] == ["COMPLETED", "LEFT_QUEUE"]
+
+    FakeSlurm(tmp_path, {"111": ["RUNNING"], "112": ["RUNNING", None]}).install(
+        monkeypatch
+    )
+    _res, payload = _wait({"slurm_jobs": ["111", "112"], "wake_on": "any"}, tmp_path)
+    assert payload["wake_reason"] == "any_finished_unverified"
+    assert payload["pending_slurm_jobs"] == ["111"]
+
+
+@pytest.mark.parametrize(
+    ("sacct", "status"),
+    [(ACCOUNTING_DISABLED, "left_queue"), (jw._SlurmCmd("ok", ""), "not_found")],
+)
+def test_scheduler_that_answers_without_listing_the_job_is_retried_first(
+    monkeypatch: pytest.MonkeyPatch, sacct: jw._SlurmCmd, status: str
+) -> None:
+    monkeypatch.setattr(
+        jw,
+        "_run_slurm_command",
+        lambda name, args: sacct if name == "sacct" else jw._SlurmCmd("ok", ""),
+    )
+    monitors: dict[str, jw._SlurmMonitor] = {}
+    for poll in range(1, 4):
+        pending, failed, issues, monitors = jw._refresh_slurm_monitors(
+            ["115"], monitors, now_monotonic=float(poll), unknown_poll_limit=3
+        )
+        assert failed == []
+        if poll < 3:
+            assert (pending, issues) == (["115"], [])
+    assert (pending, issues) == ([], [(status, "115")])
+
+
+def test_query_slurm_job_state_keeps_its_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeSlurm(tmp_path, {"113": ["OUT_OF_MEMORY"]}).install(monkeypatch)
+
+    assert jw.query_slurm_job_state("113") == "OUT_OF_MEMORY"
+    assert jw.query_slurm_job_state("114") == "UNKNOWN"
+
+
+def test_scontrol_record_parsing_handles_spaces_and_array_tasks() -> None:
+    record = (
+        "JobId=7 ArrayJobId=7 ArrayTaskId=1 JobName=a b JobState=COMPLETED "
+        "Reason=None ExitCode=0:0 DerivedExitCode=0:0 "
+        "StdErr=/scratch/my runs/slurm-7_1.err StdIn=/dev/null "
+        "StdOut=/scratch/my runs/slurm-7_1.out Power=\n"
+        "JobId=8 ArrayJobId=7 ArrayTaskId=2 JobName=a b JobState=FAILED "
+        "Reason=NonZeroExitCode ExitCode=3:0 "
+        "StdErr=/scratch/my runs/slurm-7_2.err StdIn=/dev/null "
+        "StdOut=/scratch/my runs/slurm-7_2.out Power=\n"
+    )
+
+    assert jw._parse_scontrol_job(record) == (
+        "FAILED",
+        "3:0",
+        "/scratch/my runs/slurm-7_2.out",
+        "/scratch/my runs/slurm-7_2.err",
+    )
+    assert jw._parse_scontrol_job("") == (None, "", "", "")
+    # A single record is parsed even when it is not on one line.
+    assert jw._parse_scontrol_job(
+        "JobId=5 JobName=x\n   JobState=TIMEOUT Reason=TimeLimit\n"
+        "   Requeue=1 ExitCode=0:15\n   StdErr=/a/b.err\n   StdOut=/a/b.out\n"
+    ) == ("TIMEOUT", "0:15", "/a/b.out", "/a/b.err")
+
+
+# ---------------------------------------------------------------------------
+# Defect 3: log tail, plus the command-line surface
+# ---------------------------------------------------------------------------
+
+
+def test_log_tail_reads_only_the_end_of_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "big.log"
+    lines = [f"step {idx:07d} energy=-75.4" for idx in range(40_000)]
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert log.stat().st_size > 10 * jw.LOG_TAIL_READ_BYTES
+
+    real_read_bytes = Path.read_bytes
+
+    def _no_full_read(self: Path) -> bytes:
+        assert self != log, "the whole log was read"
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _no_full_read)
+    assert jw._read_tail_lines(log, max_lines=3).splitlines() == lines[-3:]
+
+    # However many lines are requested, no more than the tail window is read.
+    monkeypatch.setattr(jw, "LOG_TAIL_READ_BYTES", 1000)
+    tail = jw._read_tail_lines(log, max_lines=10**6)
+    assert len(tail.encode("utf-8")) <= 1000
+    assert tail.splitlines()[-1] == lines[-1]
+
+    small = tmp_path / "small.log"
+    small.write_text("a\nb\n", encoding="utf-8")
+    assert jw._read_tail_lines(small) == "a\nb"
+    assert jw._read_tail_lines(tmp_path / "absent.log") == ""
+
+    alert, info = jw._check_log_watchers(
+        [{"path": "big.log", "done_regex": r"step 0039999"}], cwd=tmp_path
+    )
+    assert alert == "log_done_detected" and info is not None
+
+
+def test_cli_exit_file_flag_and_session_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "ok.exit").write_text("0\n", encoding="utf-8")
+    (tmp_path / "bad.exit").write_text("6\n", encoding="utf-8")
+    sess = _session(tmp_path)
+    monkeypatch.setenv("FERMILINK_SESSION_FILE", str(sess.session_path))
+    common = ["--interval", "0.2", "--max-wait", "10"]
+
+    assert (
+        jw._cli_main(["--pid", str(NEVER_A_PID), "--exit-file", "ok.exit", *common])
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["wake_reason"] == "all_completed"
+
+    # Flags pair by position; the second PID has no exit file.
+    rc = jw._cli_main(
+        [
+            "--pid",
+            str(NEVER_A_PID),
+            "--exit-file",
+            "bad.exit",
+            "--pid",
+            str(NEVER_A_PID + 1),
+            *common,
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert payload["wake_reason"] == "pid_failed"
+    assert payload["failed_pids"] == [{"pid": NEVER_A_PID, "exit_code": 6}]
+    assert payload["unverified_pids"] == [
+        {"pid": NEVER_A_PID + 1, "state": "NOT_FOUND"}
+    ]
+
+    # Existing flags still work without --exit-file.
+    assert jw._cli_main(["--pid", str(NEVER_A_PID + 2), *common]) == 0
+    assert (
+        json.loads(capsys.readouterr().out)["wake_reason"] == "all_finished_unverified"
+    )
+
+    ledger = HarnessSession.load_file(sess.session_path).tracked_jobs
+    assert ledger[f"pid:{NEVER_A_PID}"].state == "FAILED"
+    assert ledger[f"pid:{NEVER_A_PID + 1}"].state == "NOT_FOUND"
+    assert ledger[f"pid:{NEVER_A_PID + 2}"].state == "NOT_FOUND"
+
+
+def test_tool_schema_documents_exit_files_and_wake_reasons() -> None:
+    tool = jw.JobWaitTool()
+    exit_files = tool.parameters["properties"]["exit_files"]
+
+    assert exit_files["type"] == "array" and exit_files["items"] == {"type": "string"}
+    assert "required" not in tool.parameters
+    assert jw.EXIT_FILE_LAUNCH_RECIPE == (
+        "rm -f run.exit; nohup bash -c '( <command> ); echo $? > run.exit' > run.log 2>&1 & echo $!"
+    )
+    assert jw.EXIT_FILE_LAUNCH_RECIPE in tool.description
+    assert "echo $? > run.exit" in exit_files["description"]
+    for word in ("exit_files", "EXITED", "NOT_FOUND", "LEFT_QUEUE"):
+        assert word in tool.description
+    for reason in jw.WAKE_REASON_SUMMARIES:
+        assert f"`{reason}`" in tool.description

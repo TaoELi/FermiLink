@@ -8,15 +8,21 @@ from collections import deque
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Callable
 
 import httpx
 
-from fermilink.harness.backends import BackendError, create_backend
-from fermilink.harness.backends.base import EventCallback, emit_event
+from fermilink.harness.backends import (
+    BackendError,
+    TransientBackendError,
+    create_backend,
+)
+from fermilink.harness.backends.base import AgentBackend, EventCallback, emit_event
 from fermilink.harness.config import (
     HarnessConfig,
     load_harness_config,
+    resolve_effective_turn_budget_sec,
     save_harness_config,
 )
 from fermilink.harness.packages_catalog import (
@@ -36,6 +42,7 @@ from fermilink.harness.tools import (
     build_default_tool_registry,
 )
 from fermilink.harness.types import (
+    AssistantTurnResult,
     ChatMessage,
     ImageAttachment,
     ModelSpec,
@@ -43,9 +50,22 @@ from fermilink.harness.types import (
     format_compact_tokens,
 )
 
-MAX_TOOL_ITERATIONS = 50
+MAX_TOOL_ITERATIONS = 50  # default per-turn step limit (`max_tool_steps` in harness.json)
 _TOOL_STEP_BUDGET_WARN_REMAINING = 6
 AUTO_COMPACT_THRESHOLD_RATIO = 0.85
+
+# Waits before re-sending a request after a transient failure (rate limit, overload, network).
+TRANSIENT_RETRY_DELAYS_SEC: tuple[float, ...] = (2.0, 5.0, 15.0, 30.0)
+
+# Shortening of old log-like tool outputs (no model call; full text is kept on disk).
+TRIM_KEEP_RECENT_RESULTS = 6
+TRIM_MIN_RESULT_CHARS = 2_000
+TRIM_MIN_RECLAIM_CHARS = 32_000  # about 8k tokens
+TRIM_MIN_RECLAIM_FRACTION = 0.25  # of the active transcript
+TRIM_PRESSURE_RATIO = 0.60  # above this context fill, trim more eagerly and mid-turn
+TRIM_PRESSURE_MIN_RECLAIM_CHARS = 8_000
+
+_OUTPUT_LIMIT_STOP_REASONS = {"max_tokens", "length", "MAX_TOKENS"}
 
 _AT_FILE_TOKEN_RE = re.compile(r"(?:^|(?<=\s))@([A-Za-z0-9._~/\\-]+)")
 _IMAGE_MEDIA_TYPES = {
@@ -67,6 +87,65 @@ _SCIENTIFIC_COMPACTION_PROMPT = (
     "### 4. Key Files, Scripts, Data & Figures (Exact Paths & Metrics)\n"
     "### 5. Active / Completed PID & SLURM Job IDs and Immediate Next Steps\n"
 )
+
+
+def _describe_tool_call(name: str, arguments: dict) -> str:
+    """One-line description of a tool call so summaries keep what was actually run."""
+    if not isinstance(arguments, dict):
+        return name
+    for key in ("command", "path", "query", "url"):
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            return f"{name}: {' '.join(value.split())[:600]}"
+    for key in ("pids", "slurm_jobs", "question", "prompt"):
+        if arguments.get(key):
+            return f"{name}: {key}={str(arguments[key])[:300]}"
+    return name
+
+
+def build_compaction_transcript(messages: list[ChatMessage], *, char_budget: int) -> str:
+    """Render the conversation for the summarizer within `char_budget` characters.
+
+    The opening of the conversation (the earlier summary or the original objective) is always
+    kept, then as many of the most recent items as fit. Tool calls are listed with their
+    commands or paths so the summary can record what was actually run.
+    """
+    chunks: list[str] = []
+    for m in messages:
+        if m.role == "user" and m.text:
+            chunks.append(f"USER:\n{m.text[:6000]}")
+        elif m.role == "assistant":
+            calls = "\n".join(
+                f"  -> {_describe_tool_call(tc.name, tc.arguments)}" for tc in m.tool_calls
+            )
+            body = (m.text or "")[:6000]
+            parts = [part for part in (body, calls) if part]
+            if parts:
+                chunks.append("ASSISTANT:\n" + "\n".join(parts))
+        elif m.role == "tool":
+            for tr in m.tool_results:
+                status = " (error)" if tr.is_error else ""
+                chunks.append(f"TOOL [{tr.name}]{status}:\n{(tr.content or '')[:3000]}")
+
+    if not chunks:
+        return ""
+    head_count = min(3, len(chunks))
+    head = chunks[:head_count]
+    used = sum(len(c) for c in head)
+    tail: list[str] = []
+    for chunk in reversed(chunks[head_count:]):
+        if used + len(chunk) > char_budget:
+            break
+        tail.append(chunk)
+        used += len(chunk)
+    tail.reverse()
+    omitted = len(chunks) - head_count - len(tail)
+    middle = (
+        [f"[... {omitted} earlier item(s) omitted here to fit; they remain in the archive ...]"]
+        if omitted > 0
+        else []
+    )
+    return "\n\n".join([*head, *middle, *tail])
 
 
 def _detect_git_branch(cwd: Path) -> str | None:
@@ -186,6 +265,7 @@ class HarnessRuntime:
         self.abort_event: asyncio.Event | None = None
         self._in_stream_turn: bool = False
         self._steer_interrupt_requested: bool = False
+        self.last_compaction_archive: Path | None = None
 
         self.package_catalog: dict[str, ScientificPackageEntry] = {}
         self.skills: list[SkillEntry] = []
@@ -334,26 +414,15 @@ class HarnessRuntime:
         if len(messages) < 2:
             return "Session is already minimal; nothing to compact."
 
-        transcript_chunks: list[str] = []
-        for m in messages:
-            if m.role == "user" and m.text:
-                transcript_chunks.append(f"USER:\n{m.text[:4000]}")
-            elif m.role == "assistant":
-                t_names = ", ".join(tc.name for tc in m.tool_calls)
-                head = f"ASSISTANT ({t_names}):" if t_names else "ASSISTANT:"
-                transcript_chunks.append(f"{head}\n{(m.text or '')[:4000]}")
-            elif m.role == "tool":
-                for tr in m.tool_results:
-                    transcript_chunks.append(
-                        f"TOOL [{tr.name}]:\n{(tr.content or '')[:2000]}"
-                    )
-
+        ctx_window = max(16_000, self.config.master.context_window)
+        # Leave the summarizer well inside its own context window (~4 characters per token).
+        char_budget = int(min(600_000, max(40_000, ctx_window * 4 * 0.4)))
         prompt = _SCIENTIFIC_COMPACTION_PROMPT
         if focus_hint.strip():
             prompt += f"\nAdditional preservation focus: {focus_hint.strip()}\n"
         prompt += (
             "\n\n<transcript>\n"
-            + "\n\n".join(transcript_chunks[-40:])
+            + build_compaction_transcript(messages, char_budget=char_budget)
             + "\n</transcript>"
         )
 
@@ -368,7 +437,11 @@ class HarnessRuntime:
             on_event,
             StreamEvent(kind="status", text="Compacting scientific context..."),
         )
-        res = await backend.stream_turn(
+        res = await self._stream_turn_with_retry(
+            backend,
+            on_event=None,
+            abort_event=None,
+            notify=on_event,
             system_prompt="You are a scientific session state compactor. Preserve exact numbers, units, paths, and job IDs.",
             messages=[ChatMessage(role="user", text=prompt)],
             tools=[],
@@ -376,9 +449,113 @@ class HarnessRuntime:
         )
         summary = res.message.text.strip()
         if summary:
-            self.session.append_compaction(summary, usage=res.usage)
+            # Save the complete transcript first, so the summary never replaces the only copy.
+            archive_path = self.session.write_compaction_archive()
+            self.session.append_compaction(
+                summary, usage=res.usage, archive_path=archive_path
+            )
             self._sync_compaction_to_memory(summary)
+            self.last_compaction_archive = archive_path
+            where = f" Full transcript archived at {archive_path}." if archive_path else ""
+            emit_event(
+                on_event,
+                StreamEvent(
+                    kind="notice",
+                    text=f"Context compacted into a summary.{where}",
+                ),
+            )
         return summary or "Compaction produced empty summary."
+
+    def trim_stale_outputs(
+        self,
+        *,
+        under_pressure: bool = False,
+        on_event: EventCallback | None = None,
+    ) -> int:
+        """Shorten old, bulky log-like tool outputs in the working context (no model call).
+
+        Runs only when it frees a worthwhile share of the context, because every change to
+        earlier history costs one prompt-cache rebuild. Returns the number of outputs shortened.
+        """
+        if not getattr(self.config, "auto_trim_outputs", True):
+            return 0
+        if self.config.master.backend == "harness":
+            return 0  # agent CLIs hold and manage their own tool outputs
+        candidates, reclaimable, active_chars = self.session.plan_output_trim(
+            keep_recent=TRIM_KEEP_RECENT_RESULTS,
+            min_chars=TRIM_MIN_RESULT_CHARS,
+        )
+        if not candidates:
+            return 0
+        if under_pressure:
+            worthwhile = reclaimable >= TRIM_PRESSURE_MIN_RECLAIM_CHARS
+        else:
+            worthwhile = reclaimable >= TRIM_MIN_RECLAIM_CHARS and reclaimable >= int(
+                active_chars * TRIM_MIN_RECLAIM_FRACTION
+            )
+        if not worthwhile:
+            return 0
+        count, folder = self.session.apply_output_trim(candidates)
+        if count:
+            # The next response reports the true size; until then use an estimate.
+            self.session.latest_prompt_tokens = max(
+                0, self.session.latest_prompt_tokens - reclaimable // 4
+            )
+            where = f" Full outputs kept in {folder}." if folder else ""
+            emit_event(
+                on_event,
+                StreamEvent(
+                    kind="notice",
+                    text=(
+                        f"Shortened {count} older tool output(s) in the working context "
+                        f"(about {format_compact_tokens(reclaimable // 4)} tokens).{where}"
+                    ),
+                ),
+            )
+        return count
+
+    async def _stream_turn_with_retry(
+        self,
+        backend: AgentBackend,
+        *,
+        on_event: EventCallback | None,
+        abort_event: asyncio.Event | None,
+        notify: EventCallback | None = None,
+        **kwargs,
+    ) -> AssistantTurnResult:
+        """Call `backend.stream_turn`, re-sending after transient failures with backoff."""
+        notify_cb = notify if notify is not None else on_event
+        attempt = 0
+        while True:
+            try:
+                return await backend.stream_turn(
+                    on_event=on_event, abort_event=abort_event, **kwargs
+                )
+            except TransientBackendError as exc:
+                if attempt >= len(TRANSIENT_RETRY_DELAYS_SEC) or (
+                    abort_event is not None and abort_event.is_set()
+                ):
+                    raise
+                delay = TRANSIENT_RETRY_DELAYS_SEC[attempt]
+                attempt += 1
+                emit_event(
+                    notify_cb,
+                    StreamEvent(
+                        kind="notice",
+                        text=(
+                            f"{str(exc).rstrip().rstrip('.')}. Retrying in {delay:.0f}s "
+                            f"(attempt {attempt} of {len(TRANSIENT_RETRY_DELAYS_SEC)})."
+                        ),
+                    ),
+                )
+                if abort_event is None:
+                    await asyncio.sleep(delay)
+                    continue
+                try:
+                    await asyncio.wait_for(abort_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    continue
+                raise
 
     def _sync_compaction_to_memory(self, summary: str) -> None:
         """Persist compacted scientific ledger into `~/.fermilink` disk-mapped job memory when active."""
@@ -406,7 +583,12 @@ class HarnessRuntime:
             pass
 
     def should_auto_compact_pre_turn(self) -> bool:
-        """Check both the 85% context-window limit AND the multi-turn / cache-read economy triggers."""
+        """Decide whether to summarize the conversation before the next turn.
+
+        By default only real context pressure counts (the prompt exceeding 85% of the model's
+        window). The turn-count and cumulative cache-read triggers apply only when the opt-in
+        `auto_compact_economy` setting is on.
+        """
         if not self.config.auto_compact:
             return False
         ctx_limit = max(16_000, self.config.master.context_window)
@@ -414,6 +596,8 @@ class HarnessRuntime:
             ctx_limit * AUTO_COMPACT_THRESHOLD_RATIO
         ):
             return True
+        if not getattr(self.config, "auto_compact_economy", False):
+            return False
 
         asst_turns, cum_cache_read, latest_uncached_in = (
             self.session.active_branch_compaction_metrics()
@@ -450,12 +634,25 @@ class HarnessRuntime:
         """Execute a complete multi-step agent turn (LLM <-> scientific tools) until settled."""
         active_master = model_override or self.config.master
         active_effort = reasoning_effort_override or self.config.reasoning_effort
-        # Auto-compact prior history BEFORE appending `user_msg` (via 85% window limit OR turn/cache-read economy trigger)
+        # Before appending `user_msg`: first shorten stale log output (cheap, nothing lost),
+        # then summarize only if the context is still under real pressure.
+        pre_ctx_limit = max(16_000, active_master.context_window)
+        self.trim_stale_outputs(
+            under_pressure=self.session.latest_prompt_tokens
+            > int(pre_ctx_limit * TRIM_PRESSURE_RATIO),
+            on_event=on_event,
+        )
         if self.should_auto_compact_pre_turn():
             try:
                 await self.compact_session(on_event=on_event)
-            except BackendError:
-                pass
+            except BackendError as exc:
+                emit_event(
+                    on_event,
+                    StreamEvent(
+                        kind="notice",
+                        text=f"Automatic context compaction failed and was skipped: {exc}",
+                    ),
+                )
 
         expanded_text, images = extract_at_file_attachments(user_input, cwd=self.cwd)
         user_msg = ChatMessage(role="user", text=expanded_text, images=images)
@@ -473,13 +670,47 @@ class HarnessRuntime:
             abort_event=abort_ev, on_status=_on_tool_status
         )
 
+        max_steps = max(
+            1, int(getattr(self.config, "max_tool_steps", MAX_TOOL_ITERATIONS) or MAX_TOOL_ITERATIONS)
+        )
+        # Agent CLIs enforce the wall-clock budget themselves; for API and local models it is
+        # checked here between steps (a running command is never cut off mid-way).
+        turn_budget = (
+            0
+            if active_master.backend == "harness"
+            else resolve_effective_turn_budget_sec(self.config.turn_budget_sec)
+        )
+        turn_started = time.monotonic()
+        budget_warned = False
+        continued_after_cutoff = 0
+
         try:
-            for _step in range(MAX_TOOL_ITERATIONS):
+            for _step in range(max_steps):
                 if abort_ev.is_set():
                     break
 
-                # Mid-loop auto-compact only after tool iterations (`_step > 0`)
+                if turn_budget > 0 and _step > 0:
+                    elapsed = time.monotonic() - turn_started
+                    if elapsed >= turn_budget:
+                        emit_event(
+                            on_event,
+                            StreamEvent(
+                                kind="notice",
+                                text=(
+                                    f"Turn stopped: the {turn_budget}s wall-clock budget was reached "
+                                    f"after {_step} step(s). Send `continue` to resume, or change it "
+                                    "with `/budget`."
+                                ),
+                            ),
+                        )
+                        break
+
+                # Mid-loop context care only after tool iterations (`_step > 0`)
                 ctx_limit = max(16_000, active_master.context_window)
+                if _step > 0 and self.session.latest_prompt_tokens > int(
+                    ctx_limit * TRIM_PRESSURE_RATIO
+                ):
+                    self.trim_stale_outputs(under_pressure=True, on_event=on_event)
                 if (
                     _step > 0
                     and self.config.auto_compact
@@ -494,8 +725,14 @@ class HarnessRuntime:
                                 text="Continue executing the active objective from the Immediate Next Steps above.",
                             )
                         )
-                    except BackendError:
-                        pass
+                    except BackendError as exc:
+                        emit_event(
+                            on_event,
+                            StreamEvent(
+                                kind="notice",
+                                text=f"Automatic context compaction failed and was skipped: {exc}",
+                            ),
+                        )
 
                 system_prompt = build_minimal_system_prompt(
                     cwd=self.cwd,
@@ -525,13 +762,14 @@ class HarnessRuntime:
                 self.live_status = f"reasoning ({active_master.display_label})..."
                 self._in_stream_turn = True
                 try:
-                    turn_res = await backend.stream_turn(
+                    turn_res = await self._stream_turn_with_retry(
+                        backend,
+                        on_event=on_event,
+                        abort_event=abort_ev,
                         system_prompt=system_prompt,
                         messages=history,
                         tools=registry.schemas(),
                         reasoning_effort=active_effort,
-                        on_event=on_event,
-                        abort_event=abort_ev,
                     )
                 finally:
                     self._in_stream_turn = False
@@ -581,6 +819,19 @@ class HarnessRuntime:
                 if abort_ev.is_set():
                     break
 
+                hit_output_limit = turn_res.stop_reason in _OUTPUT_LIMIT_STOP_REASONS
+                if hit_output_limit:
+                    emit_event(
+                        on_event,
+                        StreamEvent(
+                            kind="notice",
+                            text=(
+                                "The model's reply was cut off at its output-token limit; "
+                                "asking it to continue."
+                            ),
+                        ),
+                    )
+
                 if last_assistant.tool_calls:
                     results = []
                     for tc in last_assistant.tool_calls:
@@ -599,12 +850,24 @@ class HarnessRuntime:
                             ),
                         )
                     self.live_status = ""
-                    remaining_steps = MAX_TOOL_ITERATIONS - (_step + 1)
+                    remaining_steps = max_steps - (_step + 1)
                     if results and remaining_steps == _TOOL_STEP_BUDGET_WARN_REMAINING:
                         results[-1].content = (
                             f"{results[-1].content}\n\n"
                             f"[Step budget notice: {remaining_steps} tool steps remaining in this turn — "
                             "finish reading/exploration and write, execute, and verify all required deliverables now.]"
+                        )
+                    if (
+                        results
+                        and turn_budget > 0
+                        and not budget_warned
+                        and (time.monotonic() - turn_started) >= 0.75 * turn_budget
+                    ):
+                        budget_warned = True
+                        results[-1].content = (
+                            f"{results[-1].content}\n\n"
+                            f"[Time budget notice: 75% of this turn's {turn_budget}s wall-clock budget "
+                            "has elapsed — stop exploring and write, run, and verify the required results now.]"
                         )
                     if results:
                         self.session.append_message(
@@ -630,7 +893,35 @@ class HarnessRuntime:
                     )
                     continue
 
+                # A reply cut off by the output limit is continued, a bounded number of times.
+                if hit_output_limit and continued_after_cutoff < 3:
+                    continued_after_cutoff += 1
+                    self.session.append_message(
+                        ChatMessage(
+                            role="user",
+                            text=(
+                                "Your previous reply was cut off by the output-token limit. "
+                                "Continue exactly where it stopped; for long files, write them "
+                                "in smaller pieces."
+                            ),
+                        )
+                    )
+                    continue
+
                 break
+            else:
+                # Every allowed step was used and the model still wanted to call tools.
+                emit_event(
+                    on_event,
+                    StreamEvent(
+                        kind="notice",
+                        text=(
+                            f"Turn stopped after {max_steps} tool steps (the per-turn limit). "
+                            "Send `continue` to keep going, or raise `max_tool_steps` in "
+                            "~/.fermilink/harness.json."
+                        ),
+                    ),
+                )
         finally:
             self.live_status = ""
             self.abort_event = None
@@ -669,7 +960,7 @@ class HarnessRuntime:
             line1 = line1[: max(10, width - 1)] + "…"
 
         # Line 2: ↑in ↓out Rcache Wcache CH% $cost (+peers) ctx%/window   model [thinking] +N peers
-        master_u, peer_u, _breakdown = self.session.compute_usage_totals()
+        master_u, _peer_u, _breakdown = self.session.compute_usage_totals()
         stats: list[str] = [
             f"↑{format_compact_tokens(master_u.input_tokens)}",
             f"↓{format_compact_tokens(master_u.output_tokens)}",
@@ -682,13 +973,16 @@ class HarnessRuntime:
         if ch is not None:
             stats.append(f"CH{ch:.0f}%")
 
-        if self.config.master.backend == "harness" or master_u.is_harness_or_sub:
-            cost_str = f"${master_u.cost_usd:.3f} (harness)"
-        else:
-            cost_str = f"${master_u.cost_usd:.3f}"
-        if peer_u.total_tokens > 0 or peer_u.cost_usd > 0:
-            cost_str += f" (+peers ${peer_u.cost_usd:.3f})"
-        stats.append(cost_str)
+        # Dollar figures are shown only for pay-per-token API usage. Sessions that run on an
+        # agent CLI (Codex, Claude Code, ...) are covered by that tool's own plan.
+        master_api_cost, peer_api_cost = self.session.compute_api_cost_usd()
+        if self.config.master.backend != "harness" or master_api_cost > 0:
+            cost_str = f"${master_api_cost:.3f}"
+            if peer_api_cost > 0:
+                cost_str += f" (+peers ${peer_api_cost:.3f})"
+            stats.append(cost_str)
+        elif peer_api_cost > 0:
+            stats.append(f"peers ${peer_api_cost:.3f}")
 
         ctx_win = max(1, self.config.master.context_window)
         if self.session.latest_prompt_tokens > 0:

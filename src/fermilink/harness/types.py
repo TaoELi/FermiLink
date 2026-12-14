@@ -382,12 +382,16 @@ class ChatMessage:
     provider: str | None = None
     model_id: str | None = None
     usage: TokenUsage | None = None
+    # Assistant content blocks exactly as the provider returned them (for verbatim replay).
+    provider_content: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "role": self.role,
             "text": self.text,
         }
+        if self.provider_content:
+            payload["provider_content"] = self.provider_content
         if self.thinking:
             payload["thinking"] = self.thinking
         if self.thinking_signature:
@@ -447,6 +451,11 @@ class ChatMessage:
                 if isinstance(data.get("usage"), dict)
                 else None
             ),
+            provider_content=(
+                [dict(b) for b in data["provider_content"] if isinstance(b, dict)]
+                if isinstance(data.get("provider_content"), list)
+                else None
+            ),
         )
 
 
@@ -461,6 +470,7 @@ class StreamEvent:
         "tool_output",
         "usage",
         "status",
+        "notice",
         "error",
     ]
     text: str = ""

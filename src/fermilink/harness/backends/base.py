@@ -22,6 +22,30 @@ class BackendError(RuntimeError):
     """Explicit failure raised by an API or local CLI harness backend."""
 
 
+class TransientBackendError(BackendError):
+    """Failure that is likely to succeed on retry (rate limit, overload, dropped connection)."""
+
+
+# HTTP statuses worth retrying with backoff (request timeout, conflict, rate limit, server/overload).
+RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset(
+    {408, 409, 425, 429, 500, 502, 503, 504, 529}
+)
+
+
+def backend_error_from_transport(provider: str, exc: Exception) -> BackendError:
+    """Translate an `httpx` transport failure into a `BackendError` the harness can report or retry."""
+    detail = str(exc).strip() or type(exc).__name__
+    if isinstance(exc, httpx.TimeoutException):
+        return TransientBackendError(
+            f"{provider} request timed out ({type(exc).__name__}): {detail}"
+        )
+    if isinstance(exc, httpx.TransportError):
+        return TransientBackendError(
+            f"{provider} connection failed ({type(exc).__name__}): {detail}"
+        )
+    return BackendError(f"{provider} request failed ({type(exc).__name__}): {detail}")
+
+
 @dataclass(frozen=True)
 class ToolSchema:
     """Provider-neutral JSON Schema tool declaration."""
@@ -106,4 +130,7 @@ async def raise_for_http_error(response: httpx.Response, provider: str) -> None:
                 detail = err
     except json.JSONDecodeError:
         pass
-    raise BackendError(f"{provider} API error (HTTP {response.status_code}): {detail}")
+    message = f"{provider} API error (HTTP {response.status_code}): {detail}"
+    if response.status_code in RETRYABLE_HTTP_STATUS_CODES:
+        raise TransientBackendError(message)
+    raise BackendError(message)

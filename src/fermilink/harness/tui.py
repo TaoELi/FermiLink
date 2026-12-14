@@ -170,6 +170,15 @@ class TerminalStreamRenderer:
                 )
                 self.animator.set_state(mode, event.text)
 
+        elif event.kind == "notice":
+            if not event.text:
+                return
+            self._pause_cartoon()
+            self._styler.finish()
+            self._streaming_content = False
+            self.out.write(f"{self._c('33')}  ! {event.text}{self._c('0')}\n")
+            self.out.flush()
+
         elif event.kind == "error":
             self._pause_cartoon()
             self._styler.finish()
@@ -549,6 +558,16 @@ async def _run_split_pane_scientific_tui(
         if app_ref[0] is not None:
             app_ref[0].invalidate()
 
+    def _visible_line_range() -> tuple[int, int] | None:
+        """First and last transcript lines currently on screen, if the pane has been drawn."""
+        info = transcript_window.render_info
+        if info is None:
+            return None
+        try:
+            return info.first_visible_line(), info.last_visible_line()
+        except (IndexError, KeyError, ValueError):
+            return None
+
     def _scroll_by(delta: int) -> None:
         total = max(1, scroll_state["total_lines"])
         cur = (
@@ -556,10 +575,23 @@ async def _run_split_pane_scientific_tui(
             if scroll_state["auto_follow"]
             else scroll_state["cursor_line"]
         )
+        # The pane follows an invisible cursor line. Start from the edge of what is visible in
+        # the scroll direction, so the view moves on the first key press or wheel tick instead
+        # of only after the cursor has crossed the whole pane.
+        visible = _visible_line_range()
+        if visible is not None:
+            first, last = visible
+            cur = min(cur, first) if delta < 0 else max(cur, last)
         nxt = max(0, min(total - 1, cur + delta))
         scroll_state["cursor_line"] = nxt
         scroll_state["auto_follow"] = nxt >= total - 2
         _invalidate()
+
+    def _scroll_page(direction: int) -> None:
+        """Scroll by most of a screenful (`direction` is -1 for up, +1 for down)."""
+        info = transcript_window.render_info
+        height = info.window_height if info is not None else 14
+        _scroll_by(direction * max(4, height - 2))
 
     def _scroll_handler(mouse_event) -> object:
         if mouse_event.event_type == MouseEventType.SCROLL_UP:
@@ -698,7 +730,8 @@ async def _run_split_pane_scientific_tui(
         ]
 
     def _input_top_border() -> list[Any]:
-        w = max(56, terminal_width() - 4)
+        # Corners add 2 columns; the input row below spans the full terminal width.
+        w = max(56, terminal_width() - 2)
         title = (
             "─ ⚡ Steer Input (agent active — Enter to steer reasoning now) "
             if status_state["busy"]
@@ -709,7 +742,7 @@ async def _run_split_pane_scientific_tui(
         return [(style, f"╭{title}{fill}╮")]
 
     def _input_bottom_border() -> list[Any]:
-        w = max(56, terminal_width() - 4)
+        w = max(56, terminal_width() - 2)
         style = "class:box-steer" if status_state["busy"] else "class:box-border"
         return [(style, f"╰{'─' * w}╯")]
 
@@ -874,11 +907,11 @@ async def _run_split_pane_scientific_tui(
 
     @kb.add("pageup")
     def _page_up(_event) -> None:
-        _scroll_by(-12)
+        _scroll_page(-1)
 
     @kb.add("pagedown")
     def _page_down(_event) -> None:
-        _scroll_by(12)
+        _scroll_page(1)
 
     @kb.add("c-c")
     def _ctrl_c(event) -> None:
@@ -992,6 +1025,16 @@ async def _run_split_pane_scientific_tui(
             elif ev.kind == "status" and ev.text:
                 status_state["label"] = ev.text
                 _invalidate()
+            elif ev.kind == "notice" and ev.text:
+                blocks.append(
+                    _TranscriptBlock(
+                        kind="system", raw_text=f"\033[33m  ! {ev.text}\033[0m"
+                    )
+                )
+                # Later output starts new blocks below the notice.
+                cur_proc = None
+                cur_asst = None
+                _invalidate()
             elif ev.kind == "error" and ev.text:
                 blocks.append(
                     _TranscriptBlock(
@@ -1015,6 +1058,16 @@ async def _run_split_pane_scientific_tui(
                     raw_text=f"\033[1;38;5;203mError: {exc}\033[0m",
                 )
             )
+        except Exception as exc:  # noqa: BLE001 - report and keep the session usable
+            blocks.append(
+                _TranscriptBlock(
+                    kind="system",
+                    raw_text=(
+                        f"\033[1;38;5;203mError: the turn failed unexpectedly "
+                        f"({type(exc).__name__}: {exc}). The session is still usable.\033[0m"
+                    ),
+                )
+            )
         finally:
             status_state["busy"] = False
             status_state["label"] = ""
@@ -1025,11 +1078,9 @@ async def _run_split_pane_scientific_tui(
         if initial_prompt:
             command_queue.put_nowait(_normalize_accidental_cli_flags(initial_prompt.strip()))
 
-        while True:
-            cmd_line = await command_queue.get()
-            if not cmd_line:
-                continue
-
+        async def _dispatch_one(cmd_line: str) -> bool:
+            """Handle one queued input line; return True when the app should stop."""
+            nonlocal active_turn_task
             if cmd_line.startswith("!"):
                 blocks.append(_TranscriptBlock(kind="user", raw_text=cmd_line))
                 out = await asyncio.to_thread(
@@ -1038,7 +1089,7 @@ async def _run_split_pane_scientific_tui(
                 if out:
                     blocks.append(_TranscriptBlock(kind="system", raw_text=out))
                 _invalidate()
-                continue
+                return False
 
             if cmd_line.startswith("/"):
                 emitted: list[str] = []
@@ -1054,7 +1105,7 @@ async def _run_split_pane_scientific_tui(
                         )
                 except HarnessQuitRequested:
                     app.exit(result=0)
-                    return
+                    return True
 
                 blocks[0] = _refresh_banner_block()
                 if res.ui_action and res.ui_action.startswith("fold_"):
@@ -1067,7 +1118,7 @@ async def _run_split_pane_scientific_tui(
 
                 if res.should_exit:
                     app.exit(result=0)
-                    return
+                    return True
                 if res.followup_master_prompt:
                     active_turn_task = asyncio.create_task(
                         _run_turn_into_transcript(
@@ -1099,13 +1150,41 @@ async def _run_split_pane_scientific_tui(
                             )
                             await active_turn_task
                             active_turn_task = None
-                continue
+                return False
 
             active_turn_task = asyncio.create_task(
                 _run_turn_into_transcript(cmd_line, show_user_bubble=True)
             )
             await active_turn_task
             active_turn_task = None
+            return False
+
+        while True:
+            cmd_line = await command_queue.get()
+            if not cmd_line:
+                continue
+            try:
+                if await _dispatch_one(cmd_line):
+                    return
+            except asyncio.CancelledError:
+                raise
+            except HarnessQuitRequested:
+                app.exit(result=0)
+                return
+            except Exception as exc:  # noqa: BLE001 - never let one failure freeze the session
+                active_turn_task = None
+                status_state["busy"] = False
+                status_state["label"] = ""
+                blocks.append(
+                    _TranscriptBlock(
+                        kind="system",
+                        raw_text=(
+                            f"\033[1;38;5;203mError: `{cmd_line.split()[0][:40]}` failed "
+                            f"({type(exc).__name__}: {exc}). The session is still usable.\033[0m"
+                        ),
+                    )
+                )
+                _invalidate()
 
     dispatch_task = asyncio.create_task(_dispatcher_loop())
     try:
@@ -1190,6 +1269,18 @@ async def _execute_agent_turn_with_sigint(
         renderer.finish()
         print("\n[Interrupted]")
         return 130
+    except HarnessQuitRequested:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a clear message and exit code, not a traceback
+        await animator.stop()
+        renderer.handle_event(
+            StreamEvent(
+                kind="error",
+                text=f"the turn failed unexpectedly ({type(exc).__name__}: {exc})",
+            )
+        )
+        renderer.finish()
+        return 1
     finally:
         await animator.stop()
         if installed_sig:

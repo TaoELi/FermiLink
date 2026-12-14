@@ -624,13 +624,13 @@ def build_deterministic_local_llm_plan(
             and 0.5 <= c.size_gb <= total_vram * 0.86
         ]
         if fitting_disk:
-            # Prefer scientific/ChemFlow/Qwen/DeepSeek largest checkpoint that fits VRAM
+            # Prefer largest open-weight reasoning/coding checkpoint that fits VRAM
             def _score_ckpt(c: LocalCheckpointInfo) -> tuple[int, float]:
                 low = c.name.lower()
                 sci_bonus = (
-                    3
-                    if "chemflow" in low
-                    else (2 if any(k in low for k in ("qwen4", "qwen3", "deepseek", "coder")) else 1)
+                    2
+                    if any(k in low for k in ("qwen4", "qwen3", "deepseek", "gemma", "coder"))
+                    else 1
                 )
                 return (sci_bonus, c.size_gb)
 

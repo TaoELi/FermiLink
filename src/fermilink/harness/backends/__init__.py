@@ -8,7 +8,12 @@ from typing import Any
 import httpx
 
 from fermilink.harness.backends.anthropic_api import AnthropicApiBackend
-from fermilink.harness.backends.base import AgentBackend, BackendError, ToolSchema
+from fermilink.harness.backends.base import (
+    AgentBackend,
+    BackendError,
+    ToolSchema,
+    TransientBackendError,
+)
 from fermilink.harness.backends.cli_harness import CliHarnessBackend
 from fermilink.harness.backends.gemini_api import GeminiApiBackend
 from fermilink.harness.backends.openai_api import OpenAICompatApiBackend
@@ -90,5 +95,6 @@ __all__ = [
     "GeminiApiBackend",
     "OpenAICompatApiBackend",
     "ToolSchema",
+    "TransientBackendError",
     "create_backend",
 ]

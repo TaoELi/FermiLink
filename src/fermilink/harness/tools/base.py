@@ -18,6 +18,14 @@ if TYPE_CHECKING:
     from fermilink.harness.session import HarnessSession
 
 
+# How to launch a detached job so `job_wait` can verify its exit status. The command runs in a
+# subshell so that an `exit` inside it cannot skip writing the status, and any exit file left by
+# an earlier run is removed first.
+EXIT_FILE_LAUNCH_RECIPE = (
+    "rm -f run.exit; nohup bash -c '( <command> ); echo $? > run.exit' > run.log 2>&1 & echo $!"
+)
+
+
 @dataclass
 class ToolContext:
     """Runtime context supplied to every tool execution."""

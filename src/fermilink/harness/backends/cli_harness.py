@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 from functools import lru_cache
 import json
 import os
@@ -944,15 +945,26 @@ class CliHarnessBackend(AgentBackend):
         budget_checkpoint_triggered = False
         hard_budget_exceeded = False
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(self.cwd),
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=_CLI_STREAM_LINE_LIMIT,
-            )
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=str(self.cwd),
+                    env=env,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=_CLI_STREAM_LINE_LIMIT,
+                )
+            except OSError as exc:
+                hint = (
+                    " The prompt is passed on the command line, which the operating system"
+                    " limits to about 128 KB; attach fewer or smaller files."
+                    if exc.errno == errno.E2BIG
+                    else ""
+                )
+                raise BackendError(
+                    f"Could not start CLI harness '{prov}': {exc.strerror or exc}.{hint}"
+                ) from exc
 
             async def _read_stderr() -> None:
                 assert proc is not None and proc.stderr is not None

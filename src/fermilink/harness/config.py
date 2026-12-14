@@ -402,11 +402,18 @@ def resolve_api_credentials(
     if not api_key and stored.get("api_key"):
         api_key = stored["api_key"]
 
+    # Model specs are pre-filled with the provider's public endpoint, so that value alone must
+    # not outrank an endpoint the user configured (env var or `/login <provider> <key> <url>`);
+    # otherwise a gateway key would be sent to the vendor's default host.
+    default_url = PROVIDER_DEFAULT_BASE_URLS.get(provider, "")
+    spec_url = (spec.base_url or "").strip()
+    spec_url_is_custom = bool(spec_url) and spec_url.rstrip("/") != default_url.rstrip("/")
     base_url = (
-        spec.base_url
+        (spec_url if spec_url_is_custom else "")
         or os.getenv(f"FERMILINK_{provider.upper()}_BASE_URL", "").strip()
         or stored.get("base_url")
-        or PROVIDER_DEFAULT_BASE_URLS.get(provider, "")
+        or spec_url
+        or default_url
     )
     if provider == "local" and not base_url:
         base_url = (
@@ -1391,9 +1398,16 @@ class HarnessConfig:
     memory_path: str | None = None
     show_thinking: bool = True
     auto_compact: bool = True
+    # Automatic compaction is driven by context-window pressure only. The turn-count and
+    # cache-read thresholds below are an opt-in cost-saving mode (`auto_compact_economy`).
+    auto_compact_economy: bool = False
+    # Shorten old log-like tool outputs in the working context (full text stays on disk).
+    auto_trim_outputs: bool = True
     auto_compact_turn_threshold: int = 6
     auto_compact_cache_read_threshold: int = 900_000
     turn_budget_sec: int = 0
+    # Maximum model/tool steps in one turn for API and local models.
+    max_tool_steps: int = 50
     animations: bool = True
 
     def to_dict(self) -> dict[str, Any]:
@@ -1410,9 +1424,12 @@ class HarnessConfig:
             "memory_path": self.memory_path,
             "show_thinking": self.show_thinking,
             "auto_compact": self.auto_compact,
+            "auto_compact_economy": self.auto_compact_economy,
+            "auto_trim_outputs": self.auto_trim_outputs,
             "auto_compact_turn_threshold": self.auto_compact_turn_threshold,
             "auto_compact_cache_read_threshold": self.auto_compact_cache_read_threshold,
             "turn_budget_sec": self.turn_budget_sec,
+            "max_tool_steps": self.max_tool_steps,
             "animations": self.animations,
         }
 
@@ -1568,6 +1585,8 @@ def load_harness_config(
         memory_path=memory_path,
         show_thinking=bool(payload.get("show_thinking", True)),
         auto_compact=bool(payload.get("auto_compact", True)),
+        auto_compact_economy=bool(payload.get("auto_compact_economy", False)),
+        auto_trim_outputs=bool(payload.get("auto_trim_outputs", True)),
         auto_compact_turn_threshold=max(
             0, int(payload.get("auto_compact_turn_threshold", 6) or 0)
         ),
@@ -1575,6 +1594,7 @@ def load_harness_config(
             0, int(payload.get("auto_compact_cache_read_threshold", 900_000) or 0)
         ),
         turn_budget_sec=max(0, int(payload.get("turn_budget_sec", 0) or 0)),
+        max_tool_steps=max(1, int(payload.get("max_tool_steps", 50) or 50)),
         animations=bool(payload.get("animations", True)),
     )
 
