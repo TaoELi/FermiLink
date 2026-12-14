@@ -2,23 +2,33 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import getpass
+import hashlib
+import json
+import math
+import os
 from pathlib import Path
+import re
 import shlex
-from typing import Callable
+from typing import Any, Awaitable, Callable
 
 from fermilink.harness.config import (
     CLI_HARNESS_DISPLAY_NAMES,
     PROVIDER_DISPLAY_NAMES,
     SUPPORTED_CLI_HARNESSES,
+    delete_named_hpc_profile,
     discover_available_models,
     fetch_live_api_models,
     is_cli_harness_installed,
     list_cli_harness_models,
+    load_saved_hpc_profiles,
     parse_model_spec,
     resolve_api_credentials,
+    save_named_hpc_profile,
     save_stored_auth,
 )
 from fermilink.harness.formatting import render_grayscale_compact_card
@@ -38,8 +48,19 @@ from fermilink.harness.packages_catalog import (
     probe_local_package_runtime,
     save_custom_package,
 )
+from fermilink.harness.prompt import (
+    detect_stateful_experiment_signals,
+    normalize_hpc_profile_dict,
+    parse_hpc_profile_file,
+    parse_inline_hpc_spec,
+    probe_slurm_partitions,
+)
 from fermilink.harness.session import HarnessSession
-from fermilink.harness.tools import format_peer_outcomes_markdown, run_peer_council
+from fermilink.harness.tools import (
+    PeerRunOutcome,
+    format_peer_outcomes_markdown,
+    run_peer_council,
+)
 from fermilink.harness.tools.job_wait import (
     pid_is_alive,
     query_slurm_job_state,
@@ -64,6 +85,7 @@ from fermilink.harness.ui_widgets import (
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/model", "Select model or local harness"),
+    ("/worker", "Set Stage-2 worker for sandwich mode"),
     ("/reasoning", "Set reasoning level (off..max)"),
     ("/local", "Auto-setup & serve local LLM"),
     ("/peers", "Select concurrent peer agents"),
@@ -71,9 +93,10 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/coexplore", "Co-derive, implement & verify"),
     ("/council", "Query peer agents concurrently"),
     ("/pkg", "Ground domain scientific packages"),
-    ("/hpc", "Configure SLURM cluster profile"),
+    ("/hpc", "Auto-detect or set SLURM profile"),
     ("/jobs", "Show tracked PIDs & SLURM jobs"),
-    ("/memory", "Inspect projects/memory.md"),
+    ("/memory", "Manage job memory (~/.fermilink)"),
+    ("/budget", "Set per-turn wall-clock budget (sec)"),
     ("/usage", "Show token & cost breakdown"),
     ("/compact", "Compact conversation context"),
     ("/fold", "Collapse or expand procedure boxes"),
@@ -93,10 +116,11 @@ _AUTO_LOCAL_SENTINEL = "__AUTO_SETUP_LOCAL_LLM__"
 
 _COLLAB_DESCRIPTIONS: dict[str, str] = {
     "off": "Single master model",
-    "coexplore": "Complementary co-derivation",
+    "coexplore": "Complementary co-derivation + audit",
     "consult": "Parallel peer consultation",
     "audit": "Invariance & spec audit",
     "compete": "Isolated trial workdirs",
+    "sandwich": "Frontier Stage 1+3, fast Stage-2 worker",
 }
 
 _REASONING_DESCRIPTIONS: dict[str, str] = {
@@ -116,7 +140,477 @@ class SlashCommandResult:
     handled: bool = True
     should_exit: bool = False
     followup_master_prompt: str | None = None
+    followup_model_override: ModelSpec | None = None
+    followup_effort_override: str | None = None
     ui_action: str | None = None
+    post_turn_hook: Callable[[Callable[[str], None] | None], Awaitable[str | None]] | None = None
+
+
+_AUDIT_CODE_PRIORITY_EXTS: dict[str, int] = {
+    ".py": 0,
+    ".json": 1,
+    ".lean": 1,
+    ".cpp": 1,
+    ".cc": 1,
+    ".c": 1,
+    ".h": 2,
+    ".hpp": 2,
+    ".f90": 1,
+    ".sh": 2,
+    ".toml": 3,
+    ".yaml": 3,
+    ".yml": 3,
+    ".csv": 3,
+    ".txt": 4,
+    ".md": 4,
+}
+_AUDIT_SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    ".fermilink",
+    ".pytest_cache",
+    "node_modules",
+    ".venv",
+    ".lake",
+}
+_VERDICT_TOKEN_RE = re.compile(r"\bVERDICT\s*:\s*(PASS|WARN|BLOCK)\b", re.IGNORECASE)
+_REFERENCE_ASSET_PATTERNS: tuple[str, ...] = (
+    "reference",
+    "oracle",
+    "ground_truth",
+    "immutable",
+    "readonly",
+    "test_",
+    "_test.",
+    "benchmark",
+    "instrument",
+    "calibration",
+    "counterfactual",
+    "dataset",
+    "task.md",
+    "prompt.md",
+    "readme.md",
+)
+_BUDGETED_CALL_TOKENS: tuple[str, ...] = (
+    "eval_real",
+    "oracle",
+    "force",
+    "grad",
+    "measure",
+    "acquire",
+    "potential",
+    "evaluate",
+)
+
+WorkspaceStampValue = int | tuple[int, str]
+
+
+def _extract_stamp_mtime_and_sha(val: WorkspaceStampValue) -> tuple[int, str]:
+    if isinstance(val, tuple) and len(val) == 2:
+        return int(val[0]), str(val[1])
+    return int(val), ""
+
+
+def snapshot_workspace_deliverables(cwd: Path) -> dict[Path, tuple[int, str]]:
+    """Snapshot `(st_mtime_ns, sha256)` of small text/code/reference files in `cwd` before Stage 2."""
+    snap: dict[Path, tuple[int, str]] = {}
+    root = cwd.resolve()
+    if not root.is_dir():
+        return snap
+
+    def _walk(cur: Path, depth: int) -> None:
+        if depth > 3:
+            return
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name in _AUDIT_SKIP_DIRS or entry.name.startswith(".fermilink"):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    _walk(Path(entry.path), depth + 1)
+                elif entry.is_file(follow_symlinks=False):
+                    p = Path(entry.path)
+                    if p.suffix.lower() not in _AUDIT_CODE_PRIORITY_EXTS:
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_size <= 262_144:
+                        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+                        snap[p.resolve()] = (st.st_mtime_ns, digest)
+            except OSError:
+                continue
+
+    _walk(root, 0)
+    return snap
+
+
+def collect_modified_deliverables(
+    cwd: Path,
+    before: dict[Path, WorkspaceStampValue],
+    *,
+    max_files: int = 4,
+) -> list[str]:
+    """Return up to `max_files` newly created or modified workspace deliverables for Stage-3 Peer Audit."""
+    after = snapshot_workspace_deliverables(cwd)
+    root = cwd.resolve()
+    changed: list[tuple[int, int, str]] = []
+    for path, (mtime_ns, sha_after) in after.items():
+        prev_entry = before.get(path)
+        if prev_entry is not None:
+            prev_ns, prev_sha = _extract_stamp_mtime_and_sha(prev_entry)
+            if prev_sha and sha_after == prev_sha:
+                continue
+            if not prev_sha and mtime_ns <= prev_ns:
+                continue
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            rel = str(path)
+        prio = _AUDIT_CODE_PRIORITY_EXTS.get(path.suffix.lower(), 5)
+        changed.append((prio, -mtime_ns, rel))
+    changed.sort()
+    return [rel for _prio, _neg_mt, rel in changed[:max_files]]
+
+
+def _extract_budgeted_calls(nodes: list[ast.stmt], *, include_if_branches: bool) -> set[str]:
+    found: set[str] = set()
+
+    def _visit_node(node: ast.AST) -> None:
+        if not include_if_branches and isinstance(node, ast.If):
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(node, ast.Call):
+            fn_name = ""
+            if isinstance(node.func, ast.Name):
+                fn_name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                fn_name = node.func.attr
+            low_fn = fn_name.lower()
+            if low_fn and any(tok in low_fn for tok in _BUDGETED_CALL_TOKENS):
+                found.add(fn_name)
+        for child in ast.iter_child_nodes(node):
+            _visit_node(child)
+
+    for stmt in nodes:
+        _visit_node(stmt)
+    return found
+
+
+def _detect_uncached_loop_oracle_calls(tree: ast.AST) -> list[str]:
+    """Detect `N+1` oracle/force/shot budget pattern (`eval_real` before `for` loop AND unguarded inside loop)."""
+    warnings: list[str] = []
+
+    def _scan_block(stmts: list[ast.stmt]) -> None:
+        pre_calls: set[str] = set()
+        for stmt in stmts:
+            if isinstance(stmt, ast.For):
+                unguarded_loop_calls = _extract_budgeted_calls(
+                    stmt.body, include_if_branches=False
+                )
+                overlap = sorted(pre_calls & unguarded_loop_calls)
+                for fn in overlap:
+                    warnings.append(
+                        f"`{fn}(...)` is called before `for` loop (line {stmt.lineno}) "
+                        "AND unconditionally inside every iteration (N+1 total calls for N steps — "
+                        "verify exact oracle/force/shot budget or guard the final/initial evaluation)"
+                    )
+                _scan_block(stmt.body)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _scan_block(stmt.body)
+            elif isinstance(stmt, ast.ClassDef):
+                for item in stmt.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _scan_block(item.body)
+            else:
+                pre_calls |= _extract_budgeted_calls([stmt], include_if_branches=True)
+
+    if isinstance(tree, ast.Module):
+        _scan_block(tree.body)
+    return warnings
+
+
+def _find_non_finite_json_paths(obj: Any, path: str = "$") -> list[str]:
+    bad: list[str] = []
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return [f"{path}={obj}"]
+    if isinstance(obj, str) and obj.strip().lower() in {
+        "nan",
+        "inf",
+        "+inf",
+        "-inf",
+        "infinity",
+        "+infinity",
+        "-infinity",
+    }:
+        return [f"{path}={obj!r}"]
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            bad.extend(_find_non_finite_json_paths(v, f"{path}.{k}"))
+            if len(bad) >= 6:
+                break
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            bad.extend(_find_non_finite_json_paths(v, f"{path}[{idx}]"))
+            if len(bad) >= 6:
+                break
+    return bad[:6]
+
+
+def run_deterministic_deliverable_preflight(
+    cwd: Path,
+    pre_snapshot: dict[Path, WorkspaceStampValue],
+    changed_files: list[str] | None = None,
+) -> tuple[list[str], bool]:
+    """Run zero-token deterministic AST, JSON-finiteness, and reference-asset integrity checks (<5ms).
+
+    Returns `(findings, has_critical_defect)`.
+    """
+    root = cwd.resolve()
+    findings: list[str] = []
+    has_critical = False
+
+    # 1. Check pre-existing reference/input files for deletion or unauthorized tampering
+    for pre_path, pre_val in pre_snapshot.items():
+        _prev_ns, prev_sha = _extract_stamp_mtime_and_sha(pre_val)
+        try:
+            rel = pre_path.relative_to(root).as_posix()
+        except ValueError:
+            rel = str(pre_path)
+        low_rel = rel.lower()
+        is_ref_asset = any(pat in low_rel for pat in _REFERENCE_ASSET_PATTERNS) or (
+            pre_path.exists() and not os.access(pre_path, os.W_OK)
+        )
+        if not pre_path.exists():
+            has_critical = True
+            findings.append(
+                f"[CRITICAL:DELETED_PREEXISTING_FILE] Pre-existing workspace file `{rel}` was deleted during Stage 2."
+            )
+            continue
+        if prev_sha and is_ref_asset:
+            try:
+                cur_sha = hashlib.sha256(pre_path.read_bytes()).hexdigest()
+            except OSError:
+                cur_sha = prev_sha
+            if cur_sha != prev_sha:
+                has_critical = True
+                findings.append(
+                    f"[CRITICAL:MODIFIED_REFERENCE_ASSET] Pre-existing reference/input asset `{rel}` was modified "
+                    "(restore original input asset and write only designated deliverable files)."
+                )
+
+    target_rels = (
+        list(changed_files)
+        if changed_files is not None
+        else collect_modified_deliverables(root, pre_snapshot, max_files=8)
+    )
+    for rel in target_rels:
+        fpath = (root / rel).resolve()
+        if not fpath.is_file():
+            continue
+        suffix = fpath.suffix.lower()
+        try:
+            raw_txt = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        # 2. Python AST syntax + N+1 uncached loop oracle/force call-budget check
+        if suffix == ".py":
+            try:
+                parsed_ast = ast.parse(raw_txt, filename=rel)
+            except SyntaxError as exc:
+                has_critical = True
+                findings.append(
+                    f"[CRITICAL:PYTHON_SYNTAX_ERROR] `{rel}` line {exc.lineno or '?'}: {exc.msg}"
+                )
+                continue
+            for budget_warn in _detect_uncached_loop_oracle_calls(parsed_ast):
+                findings.append(f"[WARN:OFF_BY_ONE_BUDGET_RISK] `{rel}`: {budget_warn}")
+
+        # 3. JSON parse validity + recursive NaN / Infinity rejection
+        elif suffix == ".json":
+            try:
+                parsed_json = json.loads(raw_txt)
+            except json.JSONDecodeError as exc:
+                has_critical = True
+                findings.append(f"[CRITICAL:INVALID_JSON] `{rel}`: {exc}")
+                continue
+            non_finite = _find_non_finite_json_paths(parsed_json)
+            if non_finite:
+                has_critical = True
+                findings.append(
+                    f"[CRITICAL:NON_FINITE_JSON] `{rel}` contains non-finite NaN/Infinity values: {', '.join(non_finite)}"
+                )
+
+    return findings, has_critical
+
+
+def resolve_sandwich_stage2_target(
+    runtime: HarnessRuntime,
+) -> tuple[ModelSpec | None, str | None]:
+    """Return `(model_override, effort_override)` for Stage-2 implementation when `sandwich` routing is active.
+
+    Preserves full frontier Master reasoning on stateful/irreversible instrument workspaces.
+    """
+    is_sandwich = (
+        runtime.config.collab_mode == "sandwich" or runtime.config.worker is not None
+    )
+    if not is_sandwich:
+        return None, None
+    if detect_stateful_experiment_signals(runtime.cwd):
+        return None, None
+
+    cur_eff = runtime.config.reasoning_effort
+    step_down_map = {
+        "max": "high",
+        "xhigh": "high",
+        "high": "medium",
+    }
+    if runtime.config.worker is not None:
+        worker_eff = "medium" if cur_eff in {"high", "xhigh", "max"} else cur_eff
+        return runtime.config.worker, worker_eff
+
+    return None, step_down_map.get(cur_eff, cur_eff)
+
+
+def peer_audit_requires_remediation(outcomes: list[PeerRunOutcome]) -> bool:
+    """Return True when Stage-3 peer audit flags `WARN` or `BLOCK` (or actionable defects without `PASS`)."""
+    valid_texts = [
+        o.text.strip()
+        for o in outcomes
+        if not o.error and isinstance(o.text, str) and o.text.strip()
+    ]
+    if not valid_texts:
+        return False
+
+    saw_pass = False
+    for txt in valid_texts:
+        match = _VERDICT_TOKEN_RE.search(txt)
+        if match:
+            verdict = match.group(1).upper()
+            if verdict in {"WARN", "BLOCK"}:
+                return True
+            if verdict == "PASS":
+                saw_pass = True
+        else:
+            low = txt.lower()
+            if any(
+                kw in low
+                for kw in (
+                    "off-by-one",
+                    "budget exceeded",
+                    "unit mismatch",
+                    "sign error",
+                    "missing key",
+                    "modified immutable",
+                )
+            ):
+                return True
+    return not saw_pass
+
+
+async def run_coexplore_post_audit(
+    *,
+    runtime: HarnessRuntime,
+    question: str,
+    peers: list[ModelSpec],
+    pre_snapshot: dict[Path, WorkspaceStampValue],
+    emit: Callable[[str], None],
+) -> str | None:
+    """Execute Stage-3 Zero-Token Deterministic Preflight + Cross-Family Peer Audit after `/coexplore` Stage 2.
+
+    Returns a targeted Stage-3b Master remediation prompt if `WARN`/`BLOCK` or critical preflight defect is raised,
+    or `None` on `PASS`.
+    """
+    all_changed = collect_modified_deliverables(
+        runtime.cwd, pre_snapshot, max_files=8
+    )
+    changed_files = all_changed[:4]
+    preflight_findings, has_critical_preflight = run_deterministic_deliverable_preflight(
+        runtime.cwd, pre_snapshot, changed_files=all_changed
+    )
+    preflight_block = (
+        "Deterministic Stage-3 Preflight Checks:\n"
+        + "\n".join(f"- {item}" for item in preflight_findings)
+        if preflight_findings
+        else ""
+    )
+
+    if not peers:
+        if preflight_block:
+            emit(f"\n[Stage 3 — Deterministic Deliverable Preflight]\n{preflight_block}")
+        if not has_critical_preflight:
+            return None
+        return (
+            "[Stage 3b — Deterministic Preflight Remediation]\n"
+            f"Zero-token deterministic deliverable checks flagged critical defects for:\n{question}\n\n"
+            f"{preflight_block}\n\n"
+            "Fix all critical defects immediately, re-execute to regenerate valid deliverables, and report the verified final state."
+        )
+
+    files_clause = (
+        f"Attached created/modified workspace deliverables: {', '.join(changed_files)}"
+        if changed_files
+        else "Inspect the generated workspace deliverables directly."
+    )
+    preflight_prompt_section = f"\n{preflight_block}\n\n" if preflight_block else "\n"
+    audit_prompt = (
+        f"Stage-3 Post-Execution Scientific & Invariant Audit for goal:\n{question}\n\n"
+        f"{files_clause}{preflight_prompt_section}"
+        "Audit the actual code and generated output files for:\n"
+        "1) Governing equation, unit, sign, symmetry, or conservation-law errors;\n"
+        "2) Off-by-one oracle/force/instrument call-budget overflows (e.g. uncached t=0 evaluation N_steps+1 vs N_steps) or sample-damage thresholds;\n"
+        "3) Out-of-distribution (OOD) / counterfactual / phase-boundary regimes and solver convergence guards;\n"
+        "4) Required scientific package imports, exact output schema keys, and untouched read-only input assets."
+    )
+
+    animator = FermiCartoonAnimator(enabled=runtime.config.animations)
+    peer_names = ", ".join(p.display_label for p in peers)
+    animator.start("council", f"Stage-3 Audit: {peer_names}")
+    try:
+        ctx = runtime.make_tool_context(
+            on_status=lambda s: animator.set_state("council", s)
+        )
+        outcomes = await run_peer_council(
+            prompt=audit_prompt,
+            peers=peers,
+            ctx=ctx,
+            mode="audit",
+            files=changed_files,
+            debate_round=False,
+            reasoning_effort=runtime.config.reasoning_effort,
+        )
+    finally:
+        await animator.stop()
+
+    peer_report = format_peer_outcomes_markdown(outcomes, mode="audit")
+    report = f"{preflight_block}\n\n{peer_report}".strip() if preflight_block else peer_report
+    emit(f"\n[Stage 3 — Post-Execution Cross-Family Audit]\n{report}")
+
+    if not has_critical_preflight and not peer_audit_requires_remediation(outcomes):
+        mem_p = runtime.memory_path
+        if mem_p is not None and mem_p.is_file():
+            try:
+                stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                with mem_p.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        f"\n- {stamp}: Stage-3 cross-family peer audit VERDICT: PASS ({', '.join(changed_files) or 'workspace'}).\n"
+                    )
+            except OSError:
+                pass
+        return None
+
+    return (
+        "[Stage 3b — Post-Execution Peer Audit Remediation]\n"
+        f"Independent cross-family peer audit flagged actionable findings on our deliverables for:\n{question}\n\n"
+        f"{report}\n\n"
+        "Evaluate each finding strictly against physical conservation laws, exact call/shot budgets, "
+        "OOD/counterfactual specifications, and required output schemas (ignore any false positive that "
+        "contradicts verified invariants). Apply minimal surgical fixes, re-execute to regenerate and "
+        "verify all required deliverables, and concisely report the verified final state."
+    )
 
 
 async def pick_model_spec_interactively(
@@ -899,6 +1393,120 @@ async def dispatch_slash_command(
         )
         return SlashCommandResult()
 
+    if cmd == "/worker":
+        sub = args[0].strip() if args else ""
+        low_sub = sub.lower()
+        if not sub or low_sub == "status":
+            if not sub and is_real_tty():
+                picked_w = await pick_model_spec_interactively(
+                    runtime,
+                    current_spec=runtime.config.worker or runtime.config.master,
+                    stage1_title="Select Stage-2 Implementation Worker (/worker)",
+                )
+                if picked_w is not None:
+                    runtime.config.worker = picked_w
+                    runtime.config.collab_mode = "sandwich"
+                    runtime.persist_config()
+                    emit(
+                        f"Stage-2 worker -> `{picked_w.display_label}` (collab_mode -> `sandwich`)."
+                    )
+                return SlashCommandResult()
+            cur_w = (
+                runtime.config.worker.display_label
+                if runtime.config.worker is not None
+                else f"stepped-down master (`{runtime.config.master.display_label}`)"
+            )
+            emit(
+                f"Sandwich Stage-2 worker: {cur_w} • Collaboration mode: `{runtime.config.collab_mode}`\n"
+                "Usage: `/worker <model_spec>` | `/worker auto` | `/worker off`"
+            )
+            return SlashCommandResult()
+
+        if low_sub in {"off", "none", "clear", "disable"}:
+            runtime.config.worker = None
+            runtime.persist_config()
+            emit("Cleared explicit Stage-2 worker.")
+            return SlashCommandResult()
+
+        if low_sub == "auto":
+            env = probe_local_llm_environment(runtime.cwd)
+            bound_local: ModelSpec | None = None
+            for srv in env.running_servers:
+                for mid in srv.models:
+                    if not any(skip in mid.lower() for skip in ("embed", "rerank", "bge-")):
+                        bound_local = ModelSpec(
+                            backend="api",
+                            provider="local",
+                            model_id=mid,
+                            context_window=128_000,
+                            base_url=srv.base_url,
+                            role_hint="local-worker",
+                        )
+                        break
+                if bound_local is not None:
+                    break
+            runtime.config.worker = bound_local
+            runtime.config.collab_mode = "sandwich"
+            runtime.persist_config()
+            if bound_local is not None:
+                emit(
+                    f"Auto-bound live local Stage-2 worker `{bound_local.display_label}` at `{bound_local.base_url}` (collab_mode -> `sandwich`)."
+                )
+            else:
+                emit(
+                    f"Enabled `sandwich` routing (Stage 2 runs `{runtime.config.master.display_label}` at stepped-down reasoning effort; start a local vLLM/Ollama server to offload Stage 2 locally)."
+                )
+            return SlashCommandResult()
+
+        try:
+            w_spec = parse_model_spec(sub)
+        except ValueError as exc:
+            emit(f"Error: {exc}")
+            return SlashCommandResult()
+        runtime.config.worker = w_spec
+        runtime.config.collab_mode = "sandwich"
+        runtime.persist_config()
+        emit(
+            f"Stage-2 worker -> `{w_spec.display_label}` (collab_mode -> `sandwich`)."
+        )
+        return SlashCommandResult()
+
+    if cmd == "/budget":
+        if not args:
+            cur_b = runtime.config.turn_budget_sec
+            if cur_b > 0:
+                emit(
+                    f"Active per-turn wall-clock budget: `{cur_b}s` "
+                    f"(75% deliverable wrap-up checkpoint at `{int(cur_b * 0.75)}s`)."
+                )
+            else:
+                emit(
+                    "Per-turn wall-clock budget: `off` (unbounded).\n"
+                    "Usage: `/budget <seconds>` (e.g. `/budget 900`) or `/budget off`"
+                )
+            return SlashCommandResult()
+        raw_b = args[0].strip().lower()
+        if raw_b in {"off", "none", "0", "clear", "disable"}:
+            runtime.config.turn_budget_sec = 0
+            runtime.persist_config()
+            emit("Per-turn wall-clock budget turned OFF.")
+            return SlashCommandResult()
+        try:
+            sec_val = max(0, int(float(raw_b)))
+        except ValueError:
+            emit("Usage: `/budget <seconds>` or `/budget off`")
+            return SlashCommandResult()
+        runtime.config.turn_budget_sec = sec_val
+        runtime.persist_config()
+        if sec_val > 0:
+            emit(
+                f"Per-turn wall-clock budget -> `{sec_val}s` "
+                f"(75% deliverable wrap-up checkpoint at `{int(sec_val * 0.75)}s`)."
+            )
+        else:
+            emit("Per-turn wall-clock budget turned OFF.")
+        return SlashCommandResult()
+
     if cmd == "/collab":
         if not args:
             items = [
@@ -933,7 +1541,7 @@ async def dispatch_slash_command(
         if not arg_rest:
             if is_coexplore_cmd:
                 emit(
-                    "Usage: `/coexplore [--debate] <scientific research goal or problem>`"
+                    "Usage: `/coexplore [--debate] [--no-audit] <scientific research goal or problem>`"
                 )
             else:
                 emit(
@@ -943,6 +1551,7 @@ async def dispatch_slash_command(
 
         debate = False
         no_synth = False
+        no_audit = False
         council_mode = "coexplore" if is_coexplore_cmd else "consult"
         q_tokens = list(args)
         while q_tokens and q_tokens[0].startswith("--"):
@@ -953,6 +1562,8 @@ async def dispatch_slash_command(
                 council_mode = "audit"
             elif flag == "--coexplore":
                 council_mode = "coexplore"
+            elif flag == "--no-audit":
+                no_audit = True
             elif flag in {"--no-synth", "--raw"}:
                 no_synth = True
         question = " ".join(q_tokens).strip()
@@ -974,6 +1585,12 @@ async def dispatch_slash_command(
                     "No peers configured. Run `/peers` or `/peers auto` to select peer models."
                 )
                 return SlashCommandResult()
+
+        pre_coexplore_snapshot = (
+            snapshot_workspace_deliverables(runtime.cwd)
+            if (is_coexplore_cmd and not no_audit)
+            else {}
+        )
 
         animator = FermiCartoonAnimator(enabled=runtime.config.animations)
         peer_names = ", ".join(p.display_label for p in peers)
@@ -1008,18 +1625,38 @@ async def dispatch_slash_command(
             )
             return SlashCommandResult(handled=True, followup_master_prompt=None)
 
+        stage2_model_override: ModelSpec | None = None
+        stage2_effort_override: str | None = None
         if is_coexplore_cmd:
+            stage2_model_override, stage2_effort_override = resolve_sandwich_stage2_target(
+                runtime
+            )
+            is_sandwich_exec = (
+                stage2_model_override is not None or stage2_effort_override is not None
+            )
+            sandwich_clause = (
+                "\nSANDWICH STAGE-2 EXECUTION MODE: Stage 1 frontier equations and invariants are already derived above — "
+                "do NOT re-derive them from scratch; implement, execute, and verify all deliverables directly and concisely.\n"
+                if is_sandwich_exec
+                else ""
+            )
+            mem_ref = runtime.memory_path
+            mem_clause = (
+                f" (recording key parameters/results in `{mem_ref}` if present)"
+                if mem_ref is not None
+                else ""
+            )
             synthesis_prompt = (
                 f"Execute our 3-stage Collaborative Scientific Co-Exploration workflow for:\n{question}\n\n"
                 f"{report}\n\n"
                 "NOTE: Stage 1 peer co-exploration is ALREADY complete in the Multi-Provider Peer Report above. "
                 "Do NOT invoke `fermilink-peer` or `peer_agents` in `coexplore`/`consult` mode again before "
-                "implementing; proceed directly through:\n"
+                f"implementing; proceed directly through:{sandwich_clause}\n"
                 "1) **Co-Derive & Synthesize:** Combine the strongest complementary mathematical derivations, "
                 "conservation laws, and numerical/algorithmic structures from the peer insights above with your own "
                 "first-principles analysis (resolving any tensions via dimensional analysis & exact invariants).\n"
                 "2) **Implement & Execute:** Write clean, reproducible code/derivations and execute the calculation or "
-                "simulation immediately (recording key parameters/results in `projects/memory.md` if present).\n"
+                f"simulation immediately{mem_clause}.\n"
                 "3) **Verify Invariants:** Run quantitative conservation, boundary/limiting-regime, resource-budget, "
                 "and schema checks on your generated deliverables before concluding."
             )
@@ -1031,9 +1668,31 @@ async def dispatch_slash_command(
                 "parameter sweeps during this synthesis): highlight high-confidence consensus, resolve disagreements "
                 "using physical conservation laws / falsifiability (not majority vote), and propose concrete next steps."
             )
+        post_hook: (
+            Callable[[Callable[[str], None] | None], Awaitable[str | None]] | None
+        ) = None
+        if is_coexplore_cmd and not no_audit:
+            active_peers_for_audit = list(peers)
+
+            async def _coexplore_stage3_hook(
+                emit_override: Callable[[str], None] | None = None,
+            ) -> str | None:
+                return await run_coexplore_post_audit(
+                    runtime=runtime,
+                    question=question,
+                    peers=active_peers_for_audit,
+                    pre_snapshot=pre_coexplore_snapshot,
+                    emit=emit_override or emit,
+                )
+
+            post_hook = _coexplore_stage3_hook
+
         return SlashCommandResult(
             handled=True,
             followup_master_prompt=synthesis_prompt,
+            followup_model_override=stage2_model_override,
+            followup_effort_override=stage2_effort_override,
+            post_turn_hook=post_hook,
         )
 
     if cmd == "/pkg":
@@ -1275,42 +1934,341 @@ async def dispatch_slash_command(
         return SlashCommandResult()
 
     if cmd == "/hpc":
-        if not args:
-            if runtime.hpc_profile_path is None:
-                emit(
-                    "HPC SLURM profile: inactive. Set with `/hpc <path/to/HPC_PROFILE.json>`."
+        store_path = runtime.hpc_profiles_store_path
+
+        def _format_active_hpc() -> str:
+            if runtime.hpc_profile_path is None or not isinstance(
+                runtime.hpc_profile_data, dict
+            ):
+                parts = probe_slurm_partitions()
+                det = (
+                    "Detected SLURM partitions: "
+                    + ", ".join(
+                        f"{p.name}{'*' if p.is_default else ''} ({p.summary_detail})"
+                        for p in parts
+                    )
+                    if parts
+                    else "No local `sinfo` partitions detected."
                 )
-            else:
-                emit(
-                    f"Active HPC profile: {runtime.hpc_profile_path}\n"
-                    f"  partition: {runtime.hpc_profile_data.get('slurm_default_partition') if runtime.hpc_profile_data else ''}\n"
-                    f"  defaults:  {runtime.hpc_profile_data.get('slurm_defaults') if runtime.hpc_profile_data else ''}"
+                return (
+                    "HPC SLURM profile: inactive.\n"
+                    f"  {det}\n"
+                    "  Quick setup (no JSON file needed):\n"
+                    "    `/hpc auto`                                  (auto-detect via sinfo)\n"
+                    "    `/hpc <partition> [--cpus-per-task=4 ...]`   (direct partition + sbatch flags)\n"
+                    "    `/hpc save <name> <partition> [flags...]`    (save reusable cluster profile)\n"
+                    "    `/hpc <profile.toml|yaml|json>`              (load from config file)"
                 )
+            d = runtime.hpc_profile_data
+            pname = d.get("profile_name")
+            title = (
+                f"{pname} ({runtime.hpc_profile_path})"
+                if pname
+                else str(runtime.hpc_profile_path)
+            )
+            lines = [
+                f"Active HPC profile: {title}",
+                f"  partition: {d.get('slurm_default_partition') or ''}",
+                f"  defaults:  {d.get('slurm_defaults') or '(none)'}",
+            ]
+            if d.get("slurm_resource_policy"):
+                lines.append(f"  policy:    {d.get('slurm_resource_policy')}")
+            return "\n".join(lines)
+
+        if not args and is_real_tty():
+            live_parts = probe_slurm_partitions()
+            saved_profiles = load_saved_hpc_profiles(profiles_path=store_path)
+            cur_data = runtime.hpc_profile_data or {}
+            cur_part = str(cur_data.get("slurm_default_partition") or "")
+            cur_name = str(cur_data.get("profile_name") or "")
+            hpc_items: list[ChoiceItem[str]] = []
+            for p in live_parts:
+                def_tag = " (default)" if p.is_default else ""
+                hpc_items.append(
+                    ChoiceItem(
+                        value=f"part:{p.name}",
+                        label=f"⚡ SLURM partition: {p.name}{def_tag}",
+                        detail=p.summary_detail,
+                        badge="AUTO",
+                        current=(cur_part == p.name and not cur_name),
+                    )
+                )
+            for sname, sdata in sorted(saved_profiles.items()):
+                norm_s = normalize_hpc_profile_dict(sdata) or sdata
+                spart = norm_s.get("slurm_default_partition", "")
+                sdef = norm_s.get("slurm_defaults", "")
+                hpc_items.append(
+                    ChoiceItem(
+                        value=f"saved:{sname}",
+                        label=f"★ Saved profile: {sname}",
+                        detail=f"partition={spart} {sdef}".strip(),
+                        badge="SAVED",
+                        current=(cur_name == sname),
+                    )
+                )
+            hpc_items.extend(
+                [
+                    ChoiceItem(
+                        value="custom",
+                        label="✎ Configure partition & sbatch flags...",
+                        detail="Inline setup without writing JSON",
+                    ),
+                    ChoiceItem(
+                        value="file",
+                        label="📂 Load profile file (.toml / .yaml / .json)...",
+                        detail="Import existing cluster profile",
+                    ),
+                    ChoiceItem(
+                        value="off",
+                        label="⏻ Disable HPC profile (hpc: off)",
+                        detail="Run commands locally",
+                        current=(runtime.hpc_profile_path is None),
+                    ),
+                ]
+            )
+            sub_txt = (
+                f"Active: {cur_part} ({cur_data.get('slurm_defaults') or 'no extra flags'})"
+                if cur_part
+                else "Active: off"
+            )
+            picked = interactive_select(
+                "SLURM / HPC Profile (/hpc)", hpc_items, subtitle=sub_txt
+            )
+            if picked is None:
+                return SlashCommandResult()
+            if picked == "off":
+                args = ["off"]
+                arg_rest = "off"
+            elif picked.startswith("saved:"):
+                sname = picked.split(":", 1)[1]
+                args = ["use", sname]
+                arg_rest = f"use {sname}"
+            elif picked.startswith("part:"):
+                pname = picked.split(":", 1)[1]
+                try:
+                    extra_flags = builtins.input(
+                        f"Optional sbatch defaults for `{pname}` (e.g. --cpus-per-task=4 --time=02:00:00, Enter for none): "
+                    ).strip()
+                except (EOFError, KeyboardInterrupt):
+                    return SlashCommandResult()
+                spec_line = f"{pname} {extra_flags}".strip()
+                parsed_p = parse_inline_hpc_spec(spec_line)
+                if parsed_p is not None:
+                    save_named_hpc_profile(pname, parsed_p, profiles_path=store_path)
+                    runtime.config.hpc_profile = parsed_p
+                    runtime.config.hpc_profile_path = pname
+                    runtime.persist_config()
+                    runtime.refresh_resources()
+                    emit(_format_active_hpc())
+                return SlashCommandResult()
+            elif picked == "custom":
+                try:
+                    part_in = builtins.input(
+                        "SLURM partition name (e.g. regular, gpu): "
+                    ).strip()
+                    if not part_in:
+                        return SlashCommandResult()
+                    flags_in = builtins.input(
+                        "Default sbatch flags (e.g. --account=lab --gres=gpu:1 --time=04:00:00, Enter for none): "
+                    ).strip()
+                    policy_in = builtins.input(
+                        "Optional cluster resource policy note (Enter to skip): "
+                    ).strip()
+                    save_as = builtins.input(
+                        f"Save as named profile [{part_in}]: "
+                    ).strip() or part_in
+                except (EOFError, KeyboardInterrupt):
+                    return SlashCommandResult()
+                built = normalize_hpc_profile_dict(
+                    {
+                        "partition": part_in,
+                        "defaults": flags_in,
+                        "policy": policy_in,
+                        "profile_name": save_as,
+                    }
+                )
+                if built is not None:
+                    save_named_hpc_profile(save_as, built, profiles_path=store_path)
+                    runtime.config.hpc_profile = built
+                    runtime.config.hpc_profile_path = save_as
+                    runtime.persist_config()
+                    runtime.refresh_resources()
+                    emit(_format_active_hpc())
+                return SlashCommandResult()
+            elif picked == "file":
+                try:
+                    fpath_in = builtins.input(
+                        "Path to HPC profile (.toml / .yaml / .json): "
+                    ).strip()
+                except (EOFError, KeyboardInterrupt):
+                    return SlashCommandResult()
+                if not fpath_in:
+                    return SlashCommandResult()
+                args = [fpath_in]
+                arg_rest = fpath_in
+
+        if not args or args[0].lower() in {"show", "status"}:
+            emit(_format_active_hpc())
             return SlashCommandResult()
 
-        if args[0].lower() == "off":
+        sub_hpc = args[0].lower()
+        if sub_hpc in {"off", "clear", "none", "disable"}:
+            runtime.config.hpc_profile = None
             runtime.config.hpc_profile_path = "off"
             runtime.persist_config()
             runtime.refresh_resources()
             emit("Disabled HPC SLURM profile.")
             return SlashCommandResult()
 
-        cand = Path(args[0]).expanduser()
-        resolved = (
-            cand.resolve() if cand.is_absolute() else (runtime.cwd / cand).resolve()
-        )
-        if not resolved.is_file():
-            emit(f"Error: HPC profile file not found: {resolved}")
+        if sub_hpc == "list":
+            saved_profiles = load_saved_hpc_profiles(profiles_path=store_path)
+            live_parts = probe_slurm_partitions()
+            lines = ["Saved HPC Profiles (`~/.fermilink/hpc_profiles.json`):"]
+            if saved_profiles:
+                for sname, sdata in sorted(saved_profiles.items()):
+                    norm_s = normalize_hpc_profile_dict(sdata) or sdata
+                    lines.append(
+                        f"  • {sname:<18} partition={norm_s.get('slurm_default_partition', '')}  "
+                        f"defaults={norm_s.get('slurm_defaults') or '(none)'}"
+                    )
+            else:
+                lines.append("  (none saved yet — run `/hpc save <name> <partition> [sbatch_flags...]`)")
+            lines.append("\nLive Detected SLURM Partitions (`sinfo`):")
+            if live_parts:
+                for p in live_parts:
+                    star = "*" if p.is_default else " "
+                    lines.append(f"  • {p.name}{star:<17} {p.summary_detail}")
+            else:
+                lines.append("  (no local `sinfo` daemon detected)")
+            emit("\n".join(lines))
             return SlashCommandResult()
-        runtime.config.hpc_profile_path = str(resolved)
+
+        if sub_hpc in {"rm", "remove", "del", "delete"}:
+            if len(args) < 2:
+                emit("Usage: `/hpc rm <profile_name>`")
+                return SlashCommandResult()
+            removed = delete_named_hpc_profile(args[1], profiles_path=store_path)
+            if removed:
+                if runtime.config.hpc_profile_path == args[1].strip():
+                    runtime.config.hpc_profile = None
+                    runtime.config.hpc_profile_path = "off"
+                    runtime.persist_config()
+                    runtime.refresh_resources()
+                emit(f"Removed saved HPC profile `{args[1].strip()}`.")
+            else:
+                emit(f"Saved HPC profile `{args[1].strip()}` not found.")
+            return SlashCommandResult()
+
+        if sub_hpc == "save":
+            if len(args) < 3:
+                emit(
+                    "Usage: `/hpc save <name> <partition|auto> [sbatch_flags...] [--policy \"...\"]`"
+                )
+                return SlashCommandResult()
+            prof_name = args[1].strip()
+            spec_tail = " ".join(shlex.quote(a) for a in args[2:])
+            parsed_inline = parse_inline_hpc_spec(spec_tail)
+            if parsed_inline is None:
+                emit(
+                    f"Error: Could not resolve SLURM partition from `{args[2]}` (if using `auto`, ensure `sinfo` is available)."
+                )
+                return SlashCommandResult()
+            parsed_inline["profile_name"] = prof_name
+            saved_to = save_named_hpc_profile(
+                prof_name, parsed_inline, profiles_path=store_path
+            )
+            runtime.config.hpc_profile = parsed_inline
+            runtime.config.hpc_profile_path = prof_name
+            runtime.persist_config()
+            runtime.refresh_resources()
+            emit(f"Saved `{prof_name}` to {saved_to}.\n{_format_active_hpc()}")
+            return SlashCommandResult()
+
+        saved_profiles = load_saved_hpc_profiles(profiles_path=store_path)
+        if sub_hpc == "use" and len(args) >= 2:
+            target_name = args[1].strip()
+            if target_name not in saved_profiles:
+                emit(
+                    f"Error: Saved HPC profile `{target_name}` not found. Run `/hpc list`."
+                )
+                return SlashCommandResult()
+            norm_s = normalize_hpc_profile_dict(saved_profiles[target_name])
+            runtime.config.hpc_profile = norm_s
+            runtime.config.hpc_profile_path = target_name
+            runtime.persist_config()
+            runtime.refresh_resources()
+            emit(_format_active_hpc())
+            return SlashCommandResult()
+
+        if len(args) == 1 and args[0].strip() in saved_profiles:
+            target_name = args[0].strip()
+            norm_s = normalize_hpc_profile_dict(saved_profiles[target_name])
+            runtime.config.hpc_profile = norm_s
+            runtime.config.hpc_profile_path = target_name
+            runtime.persist_config()
+            runtime.refresh_resources()
+            emit(_format_active_hpc())
+            return SlashCommandResult()
+
+        # Check if user passed a file path (`.toml`, `.yaml`, `.yml`, `.json`, `.conf`, or path separator)
+        if len(args) == 1:
+            cand = Path(args[0]).expanduser()
+            resolved = (
+                cand.resolve()
+                if cand.is_absolute()
+                else (runtime.cwd / cand).resolve()
+            )
+            looks_like_file = (
+                resolved.is_file()
+                or cand.suffix.lower()
+                in {".json", ".toml", ".yaml", ".yml", ".conf", ".cfg"}
+                or "/" in args[0]
+                or "\\" in args[0]
+            )
+            if looks_like_file:
+                if not resolved.is_file():
+                    emit(f"Error: HPC profile file not found: {resolved}")
+                    return SlashCommandResult()
+                parsed_file = parse_hpc_profile_file(resolved)
+                if parsed_file is None:
+                    emit(
+                        f"Error: {resolved} is missing a SLURM `partition` (or `slurm_default_partition`) field."
+                    )
+                    return SlashCommandResult()
+                runtime.config.hpc_profile = None
+                runtime.config.hpc_profile_path = str(resolved)
+                runtime.persist_config()
+                runtime.refresh_resources()
+                emit(f"Activated HPC profile: {runtime.hpc_profile_path}")
+                return SlashCommandResult()
+
+        # Inline zero-file configuration: `/hpc auto [--flags]` or `/hpc [set] <partition> [--sbatch-flags...]`
+        parsed_inline = parse_inline_hpc_spec(arg_rest)
+        if parsed_inline is None:
+            if sub_hpc == "auto":
+                emit(
+                    "Error: No local SLURM partitions detected via `sinfo`. "
+                    "Set explicitly with `/hpc <partition> [--cpus-per-task=4 --time=01:00:00]`."
+                )
+            else:
+                emit(
+                    "Usage: `/hpc` (interactive), `/hpc auto`, `/hpc <partition> [sbatch_flags...]`, "
+                    "`/hpc save <name> <partition> [flags...]`, or `/hpc off`."
+                )
+            return SlashCommandResult()
+
+        auto_name = str(
+            parsed_inline.get("profile_name")
+            or parsed_inline.get("slurm_default_partition")
+            or "default"
+        )
+        parsed_inline["profile_name"] = auto_name
+        save_named_hpc_profile(auto_name, parsed_inline, profiles_path=store_path)
+        runtime.config.hpc_profile = parsed_inline
+        runtime.config.hpc_profile_path = auto_name
         runtime.persist_config()
         runtime.refresh_resources()
-        if runtime.hpc_profile_path is None:
-            emit(
-                f"Error: {resolved} is missing required `slurm_default_partition` JSON field."
-            )
-        else:
-            emit(f"Activated HPC profile: {runtime.hpc_profile_path}")
+        emit(_format_active_hpc())
         return SlashCommandResult()
 
     if cmd == "/jobs":
@@ -1345,31 +2303,215 @@ async def dispatch_slash_command(
         return SlashCommandResult()
 
     if cmd == "/memory":
-        mem_path = runtime.cwd / "projects" / "memory.md"
-        if not mem_path.is_file():
-            if args and args[0].lower() == "init":
-                mem_path.parent.mkdir(parents=True, exist_ok=True)
-                mem_path.write_text(
-                    "# FermiLink Scientific Memory\n\n"
-                    "## Short-Term Memory (Operational)\n"
-                    "### Plan\n- [ ] Define baseline hypothesis and simulation parameters\n\n"
-                    "### Progress log\n\n"
-                    "## Long-Term Memory (Persistent)\n"
-                    "### File map\n\n### Simulation history\n\n### Key results\n\n"
-                    "### Parameter source mapping\n\n### Simulation uncertainty\n",
-                    encoding="utf-8",
+        def _append_memory_note(note_text: str) -> None:
+            if runtime.memory_path is None:
+                runtime.config.memory_path = None
+                runtime.persist_config()
+            target = runtime.initialize_memory_file()
+            assert target is not None
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            existing_txt = target.read_text(encoding="utf-8", errors="replace")
+            bullet = f"- {stamp}: {note_text.strip()}\n"
+            marker = "### Progress log\n"
+            if marker in existing_txt:
+                idx = existing_txt.index(marker) + len(marker)
+                updated = existing_txt[:idx] + bullet + existing_txt[idx:]
+            else:
+                updated = existing_txt.rstrip() + f"\n\n### Notes\n{bullet}"
+            target.write_text(updated, encoding="utf-8")
+            emit(f"Recorded note in `{target}`.")
+
+        def _show_memory_status() -> None:
+            mem_path = runtime.memory_path
+            if mem_path is None:
+                emit(
+                    "Job research memory: disabled (`memory: off`).\n"
+                    "  Re-enable `~/.fermilink` disk-mapped memory with `/memory workspace`, `/memory session`, or `/memory init`."
                 )
-                emit(f"Initialized {mem_path}.")
+                return
+            scope_label = (
+                "session-isolated (`~/.fermilink` disk map)"
+                if (runtime.config.memory_path or "").strip().lower()
+                in {"session", "job"}
+                else (
+                    "workspace disk-map (`~/.fermilink`)"
+                    if not runtime.config.memory_path
+                    or runtime.config.memory_path.strip().lower()
+                    in {"auto", "workspace", "default", "init"}
+                    else "custom path"
+                )
+            )
+            if not mem_path.is_file():
+                emit(
+                    f"Job memory path ({scope_label}): `{mem_path}` (not initialized yet; workspace `{runtime.cwd}` stays untouched).\n"
+                    "  Run `/memory init` (or `/memory session` for per-job isolation, `/memory note <text>` to log findings)."
+                )
+                return
+            preview = "\n".join(
+                mem_path.read_text(encoding="utf-8", errors="replace").splitlines()[:50]
+            )
+            emit(f"Memory [{scope_label}] ({mem_path}):\n{preview}")
+
+        if not args and is_real_tty():
+            cur_mem = runtime.memory_path
+            cur_mode = (runtime.config.memory_path or "workspace").strip().lower()
+            exists_tag = (
+                "initialized"
+                if (cur_mem is not None and cur_mem.is_file())
+                else ("off" if cur_mem is None else "uninitialized")
+            )
+            mem_items = [
+                ChoiceItem(
+                    value="view_init",
+                    label="📄 View / initialize job memory",
+                    detail=str(cur_mem) if cur_mem else "Re-enable & initialize in ~/.fermilink",
+                    badge=exists_tag.upper(),
+                ),
+                ChoiceItem(
+                    value="note",
+                    label="✎ Append research note...",
+                    detail="Log equation, parameter, or run outcome",
+                ),
+                ChoiceItem(
+                    value="workspace",
+                    label="📁 Workspace disk-map scope (default)",
+                    detail="~/.fermilink/sessions/<cwd-slug>/memory.md",
+                    current=(cur_mem is not None and cur_mode in {"", "auto", "workspace", "default", "init"}),
+                ),
+                ChoiceItem(
+                    value="session",
+                    label="🔒 Current job/session isolated scope",
+                    detail=f"~/.fermilink/sessions/<cwd-slug>/memory-{runtime.session.session_id}.md",
+                    current=(cur_mode in {"session", "job"}),
+                ),
+                ChoiceItem(
+                    value="path",
+                    label="📂 Custom memory file path...",
+                    detail="Bind an explicit .md path",
+                ),
+                ChoiceItem(
+                    value="clear",
+                    label="🧹 Reset / clear active memory file",
+                    detail="Start fresh for a new calculation",
+                ),
+                ChoiceItem(
+                    value="off",
+                    label="⏻ Disable memory prompt injection",
+                    detail="memory: off",
+                    current=(cur_mem is None),
+                ),
+            ]
+            picked_m = interactive_select(
+                "Job Research Memory (/memory)",
+                mem_items,
+                subtitle=f"Workspace `{runtime.cwd.name}` stays clean (hosted in ~/.fermilink)",
+            )
+            if picked_m is None:
+                return SlashCommandResult()
+            if picked_m == "view_init":
+                if runtime.memory_path is None:
+                    runtime.config.memory_path = None
+                    runtime.persist_config()
+                runtime.initialize_memory_file()
+                _show_memory_status()
+                return SlashCommandResult()
+            if picked_m == "note":
+                try:
+                    note_in = builtins.input("Research note to append: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    return SlashCommandResult()
+                if note_in:
+                    _append_memory_note(note_in)
+                return SlashCommandResult()
+            if picked_m == "path":
+                try:
+                    p_in = builtins.input("Custom memory file path: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    return SlashCommandResult()
+                if p_in:
+                    args = ["path", p_in]
+                    arg_rest = f"path {p_in}"
+                else:
+                    return SlashCommandResult()
+            else:
+                args = [picked_m]
+                arg_rest = picked_m
+
+        if not args or args[0].lower() in {"show", "status"}:
+            _show_memory_status()
+            return SlashCommandResult()
+
+        sub_mem = args[0].lower()
+        if sub_mem == "init":
+            if "--session" in [a.lower() for a in args[1:]]:
+                runtime.config.memory_path = "session"
+                runtime.persist_config()
+            elif runtime.memory_path is None:
+                runtime.config.memory_path = None
+                runtime.persist_config()
+            created = runtime.initialize_memory_file()
+            emit(f"Initialized job research memory at `{created}`.")
+            return SlashCommandResult()
+
+        if sub_mem in {"session", "job"}:
+            runtime.config.memory_path = "session"
+            runtime.persist_config()
+            if len(args) >= 2 and args[1].lower() == "init":
+                created = runtime.initialize_memory_file()
+                emit(f"Initialized session-isolated job memory at `{created}`.")
             else:
                 emit(
-                    f"No `{mem_path}` found. Run `/memory init` to scaffold unified research memory."
+                    f"Memory scope -> session-isolated (`{runtime.memory_path}`). "
+                    "Run `/memory init` to scaffold immediately."
                 )
             return SlashCommandResult()
 
-        preview = "\n".join(
-            mem_path.read_text(encoding="utf-8", errors="replace").splitlines()[:40]
-        )
-        emit(f"Memory ({mem_path}):\n{preview}")
+        if sub_mem in {"workspace", "default", "auto"}:
+            runtime.config.memory_path = None
+            runtime.persist_config()
+            emit(f"Memory scope -> `~/.fermilink` workspace disk map (`{runtime.memory_path}`).")
+            return SlashCommandResult()
+
+        if sub_mem == "path":
+            if len(args) < 2:
+                emit("Usage: `/memory path <file.md>`")
+                return SlashCommandResult()
+            cand_m = Path(args[1]).expanduser()
+            res_m = (
+                cand_m.resolve()
+                if cand_m.is_absolute()
+                else (runtime.cwd / cand_m).resolve()
+            )
+            runtime.config.memory_path = str(res_m)
+            runtime.persist_config()
+            emit(f"Memory path -> `{runtime.memory_path}`")
+            return SlashCommandResult()
+
+        if sub_mem in {"note", "add"}:
+            note_body = arg_rest[len(args[0]) :].strip()
+            if not note_body:
+                emit("Usage: `/memory note <scientific finding or parameter note>`")
+                return SlashCommandResult()
+            _append_memory_note(note_body)
+            return SlashCommandResult()
+
+        if sub_mem in {"clear", "reset"}:
+            target = runtime.memory_path
+            if target is not None and target.is_file():
+                target.unlink()
+                emit(f"Cleared `{target}`.")
+            else:
+                emit("No initialized memory file to clear.")
+            return SlashCommandResult()
+
+        if sub_mem in {"off", "none", "disable"}:
+            runtime.config.memory_path = "off"
+            runtime.persist_config()
+            emit("Disabled job research memory injection (`memory: off`).")
+            return SlashCommandResult()
+
+        # Convenience shorthand: `/memory <freeform note text>` appends directly!
+        _append_memory_note(arg_rest)
         return SlashCommandResult()
 
     if cmd == "/usage":

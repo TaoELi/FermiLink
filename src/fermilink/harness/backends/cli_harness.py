@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 import uuid
 
@@ -22,8 +26,10 @@ from fermilink.harness.backends.base import (
     emit_event,
 )
 from fermilink.harness.config import (
+    probe_codex_local_state,
     resolve_cli_harness_binary,
     resolve_codex_model_and_effort,
+    resolve_effective_turn_budget_sec,
 )
 from fermilink.harness.types import (
     AssistantTurnResult,
@@ -129,6 +135,107 @@ def _extract_native_session_id(prov: str, event: dict[str, Any]) -> str | None:
         if isinstance(oid, str) and oid.strip():
             return oid.strip()
     return None
+
+
+@lru_cache(maxsize=16)
+def _probe_codex_cli_version(codex_bin: str) -> tuple[int, int, int] | None:
+    """Probe `codex --version` (`0.171.0`+ reports cumulative thread usage on `exec resume`)."""
+    try:
+        res = subprocess.run(
+            [codex_bin, "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", f"{res.stdout or ''} {res.stderr or ''}")
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def _normalize_resumed_cli_usage(
+    *,
+    prov: str,
+    usage: TokenUsage,
+    prev_raw: dict[str, Any] | None,
+    codex_bin: str | None = None,
+    agy_used_result_fallback: bool = False,
+    final_text_len: int = 0,
+) -> dict[str, Any]:
+    """Normalize cumulative CLI `--resume` counters (`codex 0.171+`, `claude` cost, `agy` result fallback) to per-turn deltas.
+
+    Returns the raw cumulative snapshot prior to delta subtraction so subsequent resumed turns compare against it.
+    """
+    raw_snapshot: dict[str, Any] = {
+        "input_tokens": int(usage.input_tokens),
+        "cache_read_tokens": int(usage.cache_read_tokens),
+        "cache_write_tokens": int(usage.cache_write_tokens),
+        "output_tokens": int(usage.output_tokens),
+        "reasoning_tokens": int(usage.reasoning_tokens),
+        "cost_usd": float(usage.cost_usd),
+    }
+    if not isinstance(prev_raw, dict):
+        return raw_snapshot
+
+    prev_in = int(prev_raw.get("input_tokens") or 0)
+    prev_cr = int(prev_raw.get("cache_read_tokens") or 0)
+    prev_cw = int(prev_raw.get("cache_write_tokens") or 0)
+    prev_out = int(prev_raw.get("output_tokens") or 0)
+    prev_reason = int(prev_raw.get("reasoning_tokens") or 0)
+    prev_cost = float(prev_raw.get("cost_usd") or 0.0)
+
+    if prov == "claude":
+        # Claude `stream-json` token fields are per-turn, while `total_cost_usd` is cumulative session cost
+        if prev_cost > 0.0 and usage.cost_usd >= prev_cost:
+            usage.cost_usd = round(max(0.0, usage.cost_usd - prev_cost), 6)
+        return raw_snapshot
+
+    if prov == "codex":
+        ver = _probe_codex_cli_version(codex_bin) if codex_bin else None
+        monotonic_non_decreasing = (
+            usage.input_tokens >= prev_in
+            and usage.cache_read_tokens >= prev_cr
+            and usage.cache_write_tokens >= prev_cw
+            and usage.output_tokens >= prev_out
+            and usage.reasoning_tokens >= prev_reason
+            and (usage.cache_read_tokens > prev_cr or usage.output_tokens > prev_out)
+        )
+        if ver is not None:
+            is_cum = (ver >= (0, 165, 0)) and monotonic_non_decreasing
+        else:
+            # Heuristic fallback for mock binaries without `--version`: output_tokens stayed >= prev_out
+            # even though current turn output is smaller than prior cumulative output
+            is_cum = (
+                monotonic_non_decreasing
+                and prev_out > 0
+                and (usage.output_tokens - prev_out) <= max(64, final_text_len // 2)
+                and prev_out > max(64, final_text_len // 2)
+            )
+        if is_cum:
+            usage.input_tokens = max(0, usage.input_tokens - prev_in)
+            usage.cache_read_tokens = max(0, usage.cache_read_tokens - prev_cr)
+            usage.cache_write_tokens = max(0, usage.cache_write_tokens - prev_cw)
+            usage.output_tokens = max(0, usage.output_tokens - prev_out)
+            usage.reasoning_tokens = max(0, usage.reasoning_tokens - prev_reason)
+        return raw_snapshot
+
+    if prov == "agy" and agy_used_result_fallback:
+        if (
+            usage.input_tokens >= prev_in
+            and usage.cache_read_tokens >= prev_cr
+            and usage.output_tokens >= prev_out
+        ):
+            usage.input_tokens = max(0, usage.input_tokens - prev_in)
+            usage.cache_read_tokens = max(0, usage.cache_read_tokens - prev_cr)
+            usage.cache_write_tokens = max(0, usage.cache_write_tokens - prev_cw)
+            usage.output_tokens = max(0, usage.output_tokens - prev_out)
+            usage.reasoning_tokens = max(0, usage.reasoning_tokens - prev_reason)
+        return raw_snapshot
+
+    return raw_snapshot
 
 
 def _extract_usage_from_cli_event(
@@ -379,17 +486,25 @@ def _build_agy_command(
     effort: str | None,
     readonly: bool = False,
     resume_id: str | None = None,
+    extra_dirs: list[Path] | None = None,
 ) -> list[str]:
     """Construct exact command vector for Google Antigravity (`agy`) CLI."""
     cmd = [
         agy_bin,
         "--add-dir",
         str(cwd),
-        "--output-format",
-        "stream-json",
-        "--dangerously-skip-permissions",
-        "--disable-slash-commands",
     ]
+    for extra_d in extra_dirs or []:
+        if extra_d != cwd:
+            cmd.extend(["--add-dir", str(extra_d)])
+    cmd.extend(
+        [
+            "--output-format",
+            "stream-json",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+        ]
+    )
     if resume_id:
         cmd.extend(["--resume", resume_id])
     if readonly:
@@ -448,6 +563,9 @@ def _build_codex_resume_command(
     prompt: str,
     model: str | None,
     effort: str | None,
+    reset_agent_profile: bool = False,
+    model_instructions_file: Path | None = None,
+    disable_mcp_servers: bool = True,
 ) -> list[str]:
     """Construct `codex exec resume <thread_id>` vector preserving prompt cache across turns."""
     cmd = [
@@ -462,6 +580,14 @@ def _build_codex_resume_command(
         cmd.extend(["-m", model])
     if effort in {"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}:
         cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    if reset_agent_profile:
+        cmd.extend(["-c", 'agent_profile="default"'])
+    if model_instructions_file is not None:
+        cmd.extend(
+            ["-c", f"model_instructions_file={json.dumps(str(model_instructions_file))}"]
+        )
+    if disable_mcp_servers:
+        cmd.extend(["-c", "mcp_servers={}"])
     cmd.extend([resume_id, prompt])
     return cmd
 
@@ -543,6 +669,8 @@ class CliHarnessBackend(AgentBackend):
         on_event: EventCallback | None,
         abort_event: asyncio.Event | None,
         allow_resume: bool,
+        max_wall_sec: float | None = None,
+        allow_wrapup_retry: bool = True,
     ) -> AssistantTurnResult:
         del tools
         prov = (
@@ -584,7 +712,12 @@ class CliHarnessBackend(AgentBackend):
         )
         synced_count = int(resume_state.get("synced_msg_count") or 0) if resume_state else 0
 
-        uses_flag_sys_prompt = prov in {"claude", "pi"}
+        codex_custom_instructions = os.getenv(
+            "FERMILINK_CODEX_CUSTOM_INSTRUCTIONS", ""
+        ).strip().lower() in {"1", "true", "yes"}
+        uses_flag_sys_prompt = prov in {"claude", "pi"} or (
+            prov == "codex" and codex_custom_instructions
+        )
         if resume_id:
             compiled_prompt = _format_resumed_delta_prompt(
                 messages, synced_msg_count=synced_count
@@ -596,12 +729,36 @@ class CliHarnessBackend(AgentBackend):
                 include_system_prompt=not uses_flag_sys_prompt,
             )
 
+        cfg_budget = (
+            int(getattr(self.runtime_config, "turn_budget_sec", 0) or 0)
+            if self.runtime_config is not None
+            else 0
+        )
+        effective_budget = (
+            0 if self.readonly else resolve_effective_turn_budget_sec(cfg_budget)
+        )
+        phase_wall_limit: float | None = max_wall_sec
+        wrapup_wall_limit: float | None = None
+        if phase_wall_limit is None and effective_budget > 0:
+            if allow_wrapup_retry and effective_budget >= 2:
+                phase_wall_limit = float(effective_budget) * 0.75
+                wrapup_wall_limit = max(1.0, float(effective_budget) * 0.25)
+            else:
+                phase_wall_limit = float(effective_budget)
+
+        shim_tmpdir = tempfile.TemporaryDirectory(prefix="fermilink-shim-")
+        shim_path = Path(shim_tmpdir.name)
         env = dict(os.environ)
         cleanup_paths: list[Path] = []
         adapter = None
         preassigned_session_id: str | None = None
 
         if prov == "agy":
+            agy_extra_dirs = (
+                [self.session_path.parent]
+                if (not self.readonly and self.session_path is not None)
+                else []
+            )
             cmd = _build_agy_command(
                 agy_bin=resolved_exe,
                 cwd=self.cwd,
@@ -610,6 +767,7 @@ class CliHarnessBackend(AgentBackend):
                 effort=effort,
                 readonly=self.readonly,
                 resume_id=resume_id,
+                extra_dirs=agy_extra_dirs,
             )
         elif prov == "pi":
             pi_sess_file: Path | None = None
@@ -643,6 +801,7 @@ class CliHarnessBackend(AgentBackend):
             try:
                 adapter = registry.get(prov)
             except KeyError as exc:
+                shim_tmpdir.cleanup()
                 raise BackendError(f"Unknown CLI harness provider '{prov}'.") from exc
 
             raw_bin = adapter.resolve_binary(
@@ -654,10 +813,24 @@ class CliHarnessBackend(AgentBackend):
             legacy_effort = (
                 effort if effort in {"low", "medium", "high", "xhigh", "max"} else None
             )
+            reset_codex_profile = False
+            codex_sys_file: Path | None = None
             if prov == "codex":
+                codex_state = probe_codex_local_state()
+                reset_codex_profile = codex_state.has_custom_agent_profile
                 model_override, legacy_effort, _ = resolve_codex_model_and_effort(
                     model_override, effort
                 )
+                if codex_custom_instructions:
+                    if not self.readonly and self.session_path is not None:
+                        codex_sys_file = self.session_path.with_suffix(".codex_sys.md")
+                    else:
+                        codex_sys_file = shim_path / "codex_sys.md"
+                    try:
+                        codex_sys_file.parent.mkdir(parents=True, exist_ok=True)
+                        codex_sys_file.write_text(system_prompt, encoding="utf-8")
+                    except OSError:
+                        codex_sys_file = None
 
             if prov == "codex" and resume_id and not self.readonly:
                 cmd = _build_codex_resume_command(
@@ -666,6 +839,9 @@ class CliHarnessBackend(AgentBackend):
                     prompt=compiled_prompt,
                     model=model_override,
                     effort=legacy_effort,
+                    reset_agent_profile=reset_codex_profile,
+                    model_instructions_file=codex_sys_file,
+                    disable_mcp_servers=True,
                 )
             else:
                 cmd = adapter.build_exec_command(
@@ -678,17 +854,34 @@ class CliHarnessBackend(AgentBackend):
                     reasoning_effort=legacy_effort,
                     json_output=adapter.uses_json_stream(),
                 )
-                if (
-                    prov == "codex"
-                    and self.readonly
-                    and "--skip-git-repo-check" not in cmd
-                    and len(cmd) >= 2
-                ):
-                    cmd = [*cmd[:-1], "--skip-git-repo-check", cmd[-1]]
+                if prov == "codex" and len(cmd) >= 2:
+                    extra_codex: list[str] = []
+                    if self.readonly and "--skip-git-repo-check" not in cmd:
+                        extra_codex.append("--skip-git-repo-check")
+                    if reset_codex_profile:
+                        extra_codex.extend(["-c", 'agent_profile="default"'])
+                    if codex_sys_file is not None:
+                        extra_codex.extend(
+                            [
+                                "-c",
+                                f"model_instructions_file={json.dumps(str(codex_sys_file))}",
+                            ]
+                        )
+                    extra_codex.extend(["-c", "mcp_servers={}"])
+                    if extra_codex:
+                        cmd = [*cmd[:-1], *extra_codex, cmd[-1]]
                 elif prov == "claude" and len(cmd) >= 2:
-                    # Replace Claude Code's heavy default coding prompt with compact scientific prompt
+                    # Slim Claude Code's default coding prompt & unused tool/MCP schemas for scientific runs
+                    claude_tools = (
+                        "Read,Glob,Grep"
+                        if self.readonly
+                        else "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch"
+                    )
                     extra_claude = [
                         "--disable-slash-commands",
+                        "--strict-mcp-config",
+                        "--tools",
+                        claude_tools,
                         "--system-prompt",
                         system_prompt,
                     ]
@@ -713,8 +906,6 @@ class CliHarnessBackend(AgentBackend):
                 reasoning_effort=legacy_effort,
             )
 
-        shim_tmpdir = tempfile.TemporaryDirectory(prefix="fermilink-shim-")
-        shim_path = Path(shim_tmpdir.name)
         _write_cli_helper_shims(shim_path)
         env["PATH"] = f"{shim_path}{os.pathsep}{env.get('PATH', '')}"
         if self.session_path is not None:
@@ -739,6 +930,8 @@ class CliHarnessBackend(AgentBackend):
         raw_stdout_lines: list[str] = []
         stderr_lines: list[str] = []
         captured_native_id: str | None = resume_id or preassigned_session_id
+        persisted_stream_sid: str | None = None
+        saw_agy_step_usage = False
         full_est_chars = sum(len(m.text or "") for m in messages) + len(system_prompt)
         usage = TokenUsage(
             is_harness_or_sub=True,
@@ -747,6 +940,9 @@ class CliHarnessBackend(AgentBackend):
         saw_provider_usage = False
 
         proc: asyncio.subprocess.Process | None = None
+        start_mono = time.monotonic()
+        budget_checkpoint_triggered = False
+        hard_budget_exceeded = False
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -773,8 +969,19 @@ class CliHarnessBackend(AgentBackend):
                 if abort_event is not None and abort_event.is_set():
                     proc.terminate()
                     break
+                read_timeout = 0.5
+                if phase_wall_limit is not None:
+                    remaining_wall = phase_wall_limit - (time.monotonic() - start_mono)
+                    if remaining_wall <= 0:
+                        if wrapup_wall_limit is not None and allow_wrapup_retry:
+                            budget_checkpoint_triggered = True
+                        else:
+                            hard_budget_exceeded = True
+                        proc.terminate()
+                        break
+                    read_timeout = min(0.5, max(0.05, remaining_wall))
                 try:
-                    line_b = await _safe_readline(proc.stdout, timeout=0.5)
+                    line_b = await _safe_readline(proc.stdout, timeout=read_timeout)
                 except asyncio.TimeoutError:
                     continue
                 if not line_b:
@@ -799,7 +1006,24 @@ class CliHarnessBackend(AgentBackend):
                 found_sid = _extract_native_session_id(prov, ev)
                 if found_sid and prov != "pi":
                     captured_native_id = found_sid
+                if (
+                    not self.readonly
+                    and captured_native_id
+                    and captured_native_id != persisted_stream_sid
+                    and self.session is not None
+                    and hasattr(self.session, "set_cli_session_state")
+                ):
+                    # P0.1: Persist native CLI session ID immediately on stream start so timeouts/interrupts
+                    # never drop `--resume` prompt-cache continuity on the next turn!
+                    persisted_stream_sid = captured_native_id
+                    self.session.set_cli_session_state(
+                        spec_id=self.spec.spec_id,
+                        native_id=captured_native_id,
+                        synced_msg_count=len(messages),
+                    )
 
+                if prov == "agy" and isinstance(ev.get("step_update"), dict) and isinstance(ev["step_update"].get("usage"), dict):
+                    saw_agy_step_usage = True
                 if _extract_usage_from_cli_event(ev, usage, prov=prov):
                     saw_provider_usage = True
 
@@ -941,8 +1165,24 @@ class CliHarnessBackend(AgentBackend):
                                 StreamEvent(kind="text_delta", text=res_txt + "\n"),
                             )
 
-            await stderr_task
-            rc = await proc.wait()
+            terminated_early = (
+                budget_checkpoint_triggered
+                or hard_budget_exceeded
+                or bool(abort_event and abort_event.is_set())
+            )
+            if terminated_early:
+                try:
+                    rc = await asyncio.wait_for(proc.wait(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    rc = await proc.wait()
+                try:
+                    await asyncio.wait_for(stderr_task, timeout=0.5)
+                except asyncio.TimeoutError:
+                    stderr_task.cancel()
+            else:
+                await stderr_task
+                rc = await proc.wait()
         finally:
             shim_tmpdir.cleanup()
             for cp in cleanup_paths:
@@ -953,9 +1193,10 @@ class CliHarnessBackend(AgentBackend):
 
         final_text = "".join(delta_chunks).strip() or snapshot_text.strip()
         aborted = bool(abort_event and abort_event.is_set())
+        terminated_by_budget = budget_checkpoint_triggered or hard_budget_exceeded
 
         # If a resumed native CLI session failed cleanly before producing output, fall back once
-        if rc != 0 and not aborted and not final_text and resume_id:
+        if rc != 0 and not aborted and not terminated_by_budget and not final_text and resume_id:
             if self.session is not None and hasattr(
                 self.session, "clear_cli_session_state"
             ):
@@ -968,32 +1209,159 @@ class CliHarnessBackend(AgentBackend):
                 on_event=on_event,
                 abort_event=abort_event,
                 allow_resume=False,
+                max_wall_sec=max_wall_sec,
+                allow_wrapup_retry=allow_wrapup_retry,
             )
 
-        if rc != 0 and not aborted and not final_text:
+        if rc != 0 and not aborted and not terminated_by_budget and not final_text:
             err_msg = "".join(stderr_lines).strip() or "\n".join(raw_stdout_lines[-10:])
             raise BackendError(
                 f"CLI harness '{prov}' exited with code {rc}: {err_msg[:500]}"
             )
 
-        # Persist native CLI session ID for high-cache-hit follow-up turns (including after mid-turn steer!)
+        raw_cum_snapshot: dict[str, Any] | None = None
+        if saw_provider_usage:
+            prev_raw_cum = (
+                resume_state.get("raw_cumulative_usage")
+                if (
+                    isinstance(resume_state, dict)
+                    and resume_id
+                    and captured_native_id == resume_id
+                )
+                else None
+            )
+            raw_cum_snapshot = _normalize_resumed_cli_usage(
+                prov=prov,
+                usage=usage,
+                prev_raw=prev_raw_cum if isinstance(prev_raw_cum, dict) else None,
+                codex_bin=resolved_exe if prov == "codex" else None,
+                agy_used_result_fallback=(prov == "agy" and not saw_agy_step_usage),
+                final_text_len=len(final_text) + sum(len(x) for x in thinking_chunks),
+            )
+
+        # Persist native CLI session ID & raw cumulative baseline for high-cache-hit follow-up turns
         if (
             not self.readonly
             and captured_native_id
             and self.session is not None
             and hasattr(self.session, "set_cli_session_state")
         ):
-            next_synced = len(messages) + (0 if aborted and not final_text else 1)
+            next_synced = len(messages) + (
+                0 if (aborted or terminated_by_budget) and not final_text else 1
+            )
             self.session.set_cli_session_state(
                 spec_id=self.spec.spec_id,
                 native_id=captured_native_id,
                 synced_msg_count=next_synced,
+                raw_cumulative_usage=raw_cum_snapshot,
             )
 
         if not saw_provider_usage:
             usage.input_tokens = max(1, len(compiled_prompt) // 4)
             usage.output_tokens = max(1, len(final_text) // 4)
             usage.estimated = True
+
+        # P1.3: At 75% of wall-clock turn budget, trigger a resumed deliverable wrap-up sprint!
+        if budget_checkpoint_triggered and not aborted:
+            emit_event(
+                on_event,
+                StreamEvent(
+                    kind="status",
+                    text=(
+                        f"75% turn budget reached ({(phase_wall_limit or 0.0):.0f}s/{effective_budget}s) — "
+                        "steering agent to finalize & verify deliverables..."
+                    ),
+                ),
+            )
+            wrapup_msgs = list(messages)
+            if final_text or thinking_chunks:
+                wrapup_msgs.append(
+                    ChatMessage(
+                        role="assistant",
+                        text=final_text,
+                        thinking="".join(thinking_chunks).strip(),
+                    )
+                )
+            wrapup_msgs.append(
+                ChatMessage(
+                    role="user",
+                    text=(
+                        "[Time-budget checkpoint (75% of turn wall-clock budget elapsed)]: "
+                        "Stop further exploration or derivation immediately. Write, execute, "
+                        "and verify all required output deliverable files now before concluding."
+                    ),
+                )
+            )
+            if (
+                not self.readonly
+                and captured_native_id
+                and self.session is not None
+                and hasattr(self.session, "set_cli_session_state")
+            ):
+                self.session.set_cli_session_state(
+                    spec_id=self.spec.spec_id,
+                    native_id=captured_native_id,
+                    synced_msg_count=len(wrapup_msgs) - 1,
+                    raw_cumulative_usage=raw_cum_snapshot,
+                )
+            wrap_res = await self._stream_turn_impl(
+                system_prompt=system_prompt,
+                messages=wrapup_msgs,
+                tools=[],
+                reasoning_effort=reasoning_effort,
+                on_event=on_event,
+                abort_event=abort_event,
+                allow_resume=bool(captured_native_id),
+                max_wall_sec=wrapup_wall_limit,
+                allow_wrapup_retry=False,
+            )
+            combined_usage = TokenUsage(
+                is_harness_or_sub=True,
+                context_tokens=max(usage.context_tokens, wrap_res.usage.context_tokens),
+            )
+            combined_usage.add(usage)
+            combined_usage.add(wrap_res.usage)
+            merged_text = "\n\n".join(
+                part for part in (final_text, wrap_res.message.text.strip()) if part
+            ).strip()
+            merged_thinking = "\n".join(
+                part
+                for part in (
+                    "".join(thinking_chunks).strip(),
+                    wrap_res.message.thinking.strip(),
+                )
+                if part
+            ).strip()
+            if (
+                not self.readonly
+                and self.session is not None
+                and hasattr(self.session, "get_cli_session_state")
+                and hasattr(self.session, "set_cli_session_state")
+            ):
+                latest_st = self.session.get_cli_session_state(self.spec.spec_id)
+                if latest_st and latest_st.get("native_id"):
+                    self.session.set_cli_session_state(
+                        spec_id=self.spec.spec_id,
+                        native_id=str(latest_st["native_id"]),
+                        synced_msg_count=len(messages) + 1,
+                        raw_cumulative_usage=latest_st.get("raw_cumulative_usage"),
+                    )
+            merged_msg = ChatMessage(
+                role="assistant",
+                text=merged_text,
+                thinking=merged_thinking,
+                provider=f"harness::{prov}",
+                model_id=model_override or "default",
+                usage=combined_usage,
+            )
+            return AssistantTurnResult(
+                message=merged_msg,
+                usage=combined_usage,
+                stop_reason=wrap_res.stop_reason,
+            )
+
+        if hard_budget_exceeded and not final_text:
+            final_text = "[Turn wall-clock budget reached]"
 
         emit_event(on_event, StreamEvent(kind="usage", usage=usage))
         msg = ChatMessage(
@@ -1007,5 +1375,9 @@ class CliHarnessBackend(AgentBackend):
         return AssistantTurnResult(
             message=msg,
             usage=usage,
-            stop_reason="aborted" if aborted else "stop",
+            stop_reason=(
+                "aborted"
+                if aborted
+                else ("time_budget" if hard_budget_exceeded else "stop")
+            ),
         )

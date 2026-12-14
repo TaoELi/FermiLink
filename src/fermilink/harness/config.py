@@ -28,6 +28,7 @@ from fermilink.providers import provider_bin_env_key, resolve_provider_binary
 
 HARNESS_CONFIG_FILENAME = "harness.json"
 HARNESS_AUTH_FILENAME = "harness_auth.json"
+HARNESS_HPC_PROFILES_FILENAME = "hpc_profiles.json"
 
 SUPPORTED_CLI_HARNESSES: tuple[str, ...] = (
     "codex",
@@ -240,6 +241,74 @@ def resolve_harness_config_path() -> Path:
 
 def resolve_harness_auth_path() -> Path:
     return resolve_fermilink_home() / HARNESS_AUTH_FILENAME
+
+
+def resolve_hpc_profiles_path() -> Path:
+    return resolve_fermilink_home() / HARNESS_HPC_PROFILES_FILENAME
+
+
+def load_saved_hpc_profiles(
+    *, profiles_path: Path | None = None
+) -> dict[str, dict[str, Any]]:
+    """Load named SLURM/HPC cluster profiles from `~/.fermilink/hpc_profiles.json`."""
+    path = profiles_path or resolve_hpc_profiles_path()
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    container = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else raw
+    out: dict[str, dict[str, Any]] = {}
+    for name, entry in container.items():
+        if isinstance(name, str) and name.strip() and isinstance(entry, dict):
+            out[name.strip()] = dict(entry)
+    return out
+
+
+def save_named_hpc_profile(
+    name: str,
+    profile: dict[str, Any],
+    *,
+    profiles_path: Path | None = None,
+) -> Path:
+    """Persist a named SLURM/HPC profile into `~/.fermilink/hpc_profiles.json`."""
+    path = profiles_path or resolve_hpc_profiles_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_saved_hpc_profiles(profiles_path=path)
+    key = name.strip()
+    stored = dict(profile)
+    stored["profile_name"] = key
+    existing[key] = stored
+    path.write_text(
+        json.dumps({"version": 1, "profiles": existing}, indent=2, sort_keys=True)
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def delete_named_hpc_profile(
+    name: str,
+    *,
+    profiles_path: Path | None = None,
+) -> bool:
+    """Remove a named SLURM/HPC profile from `~/.fermilink/hpc_profiles.json`."""
+    path = profiles_path or resolve_hpc_profiles_path()
+    existing = load_saved_hpc_profiles(profiles_path=path)
+    key = name.strip()
+    if key not in existing:
+        return False
+    existing.pop(key, None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"version": 1, "profiles": existing}, indent=2, sort_keys=True)
+        + "\n",
+        encoding="utf-8",
+    )
+    return True
 
 
 def load_stored_auth(*, auth_path: Path | None = None) -> dict[str, dict[str, str]]:
@@ -557,7 +626,10 @@ class CodexModelMeta:
 @dataclass
 class CodexLocalState:
     configured_model: str | None = None
+    raw_configured_model: str | None = None
+    stale_configured_model: str | None = None
     configured_reasoning_effort: str | None = None
+    has_custom_agent_profile: bool = False
     migrations: dict[str, str] = field(default_factory=dict)
     models_by_slug: dict[str, CodexModelMeta] = field(default_factory=dict)
     visible_models: list[tuple[str, str]] = field(default_factory=list)
@@ -603,7 +675,44 @@ def _parse_toml_dict_lenient(path: Path) -> dict[str, Any]:
         )
         if em:
             fallback["model_reasoning_effort"] = em.group(1).strip()
+        apm = re.match(r'^agent_profile\s*=\s*["\']?([^"\'#\s]+)["\']?', stripped)
+        if apm:
+            fallback["agent_profile"] = apm.group(1).strip()
     return fallback
+
+
+def _codex_uses_chatgpt_auth(codex_home: Path) -> bool:
+    """Return True when Codex uses ChatGPT/OAuth login (where unlisted slugs fail) rather than an API key."""
+    for env_k in (*PROVIDER_ENV_KEYS["openai"], "CODEX_ACCESS_TOKEN"):
+        val = os.getenv(env_k, "").strip()
+        if val and val not in _PLACEHOLDER_KEYS:
+            return False
+    auth_mode = (
+        os.getenv("FERMILINK_CODEX_AUTH_MODE", "").strip()
+        or os.getenv("CODEX_AUTH_MODE", "").strip()
+    ).lower()
+    if auth_mode in {"api", "api_key", "apikey"}:
+        return False
+    auth_file = codex_home / "auth.json"
+    if auth_file.is_file():
+        try:
+            parsed = json.loads(auth_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            file_key = parsed.get("OPENAI_API_KEY")
+            if (
+                isinstance(file_key, str)
+                and file_key.strip()
+                and file_key.strip() not in _PLACEHOLDER_KEYS
+            ):
+                return False
+            if parsed.get("tokens") or str(parsed.get("auth_mode") or "").lower() in {
+                "chatgpt",
+                "oauth",
+            }:
+                return True
+    return (codex_home / "models_cache.json").is_file()
 
 
 def probe_codex_local_state() -> CodexLocalState:
@@ -624,6 +733,11 @@ def probe_codex_local_state() -> CodexLocalState:
         if isinstance(cfg.get("model_reasoning_effort"), str)
         else None
     )
+    raw_agent_prof = (
+        cfg.get("agent_profile") if isinstance(cfg.get("agent_profile"), str) else None
+    )
+    if raw_agent_prof and raw_agent_prof.strip() and raw_agent_prof.strip() != "default":
+        state.has_custom_agent_profile = True
 
     # Support Codex `profile = "<name>"` (`[profiles.<name>]` & `<name>.config.toml`)
     active_profile = cfg.get("profile") if isinstance(cfg.get("profile"), str) else None
@@ -690,8 +804,17 @@ def probe_codex_local_state() -> CodexLocalState:
                     state.visible_models.append((slug, meta.description))
 
     migrated_model = state.migrate_slug(raw_model) if raw_model else None
+    state.raw_configured_model = migrated_model
     if migrated_model:
-        state.configured_model = migrated_model
+        if (
+            state.visible_models
+            and migrated_model not in state.models_by_slug
+            and _codex_uses_chatgpt_auth(codex_home)
+        ):
+            state.stale_configured_model = migrated_model
+            state.configured_model = state.visible_models[0][0]
+        else:
+            state.configured_model = migrated_model
     elif state.visible_models:
         # When `config.toml` omits `model`, Codex uses its server-pushed top default in `models_cache.json`
         state.configured_model = state.visible_models[0][0]
@@ -708,11 +831,22 @@ def resolve_codex_model_and_effort(
 ) -> tuple[str | None, str | None, int]:
     """Normalize a Codex CLI model override and clamp reasoning effort to what that model supports."""
     state = probe_codex_local_state()
-    effective_model = (
-        state.migrate_slug(requested_model)
-        if (requested_model and requested_model != "default")
-        else None
-    )
+    if requested_model and requested_model != "default":
+        migrated = state.migrate_slug(requested_model)
+        if (
+            migrated
+            and state.visible_models
+            and migrated not in state.models_by_slug
+            and _codex_uses_chatgpt_auth(_resolve_codex_home())
+        ):
+            effective_model: str | None = state.visible_models[0][0]
+        else:
+            effective_model = migrated
+    elif state.stale_configured_model and state.configured_model:
+        # Override stale/unsupported `config.toml` slug so bare `harness::codex` succeeds on ChatGPT auth
+        effective_model = state.configured_model
+    else:
+        effective_model = None
     lookup_slug = effective_model or state.configured_model
     meta = state.models_by_slug.get(lookup_slug or "")
     ctx_window = meta.context_window if meta else 272_000
@@ -1248,12 +1382,18 @@ class HarnessConfig:
 
     master: ModelSpec
     peers: list[ModelSpec] = field(default_factory=list)
+    worker: ModelSpec | None = None
     reasoning_effort: str = "high"
     collab_mode: str = "coexplore"
     pinned_packages: list[str] = field(default_factory=list)
     hpc_profile_path: str | None = None
+    hpc_profile: dict[str, Any] | None = None
+    memory_path: str | None = None
     show_thinking: bool = True
     auto_compact: bool = True
+    auto_compact_turn_threshold: int = 6
+    auto_compact_cache_read_threshold: int = 900_000
+    turn_budget_sec: int = 0
     animations: bool = True
 
     def to_dict(self) -> dict[str, Any]:
@@ -1261,14 +1401,35 @@ class HarnessConfig:
             "version": 1,
             "master": self.master.to_dict(),
             "peers": [peer.to_dict() for peer in self.peers],
+            "worker": self.worker.to_dict() if self.worker is not None else None,
             "reasoning_effort": self.reasoning_effort,
             "collab_mode": self.collab_mode,
             "pinned_packages": list(self.pinned_packages),
             "hpc_profile_path": self.hpc_profile_path,
+            "hpc_profile": dict(self.hpc_profile) if isinstance(self.hpc_profile, dict) else None,
+            "memory_path": self.memory_path,
             "show_thinking": self.show_thinking,
             "auto_compact": self.auto_compact,
+            "auto_compact_turn_threshold": self.auto_compact_turn_threshold,
+            "auto_compact_cache_read_threshold": self.auto_compact_cache_read_threshold,
+            "turn_budget_sec": self.turn_budget_sec,
             "animations": self.animations,
         }
+
+
+def resolve_effective_turn_budget_sec(configured: int = 0) -> int:
+    """Resolve active per-turn wall-clock budget in seconds (`0` means unbounded)."""
+    if isinstance(configured, int) and configured > 0:
+        return configured
+    raw_env = os.getenv("FERMILINK_TURN_BUDGET_SEC", "").strip()
+    if raw_env:
+        try:
+            parsed = int(float(raw_env))
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return 0
 
 
 def select_default_master_and_peers(
@@ -1356,6 +1517,16 @@ def load_harness_config(
         if isinstance(raw_peers, list)
         else default_peers
     )
+    raw_worker = payload.get("worker")
+    worker = ModelSpec.from_dict(raw_worker) if isinstance(raw_worker, dict) else None
+    if worker is not None and worker.backend == "harness" and worker.provider in _CLI_HARNESS_ALIASES:
+        worker = ModelSpec(
+            backend="harness",
+            provider=_CLI_HARNESS_ALIASES[worker.provider],
+            model_id=worker.model_id,
+            context_window=worker.context_window,
+            role_hint=worker.role_hint,
+        )
     effort = str(payload.get("reasoning_effort") or "high").strip().lower()
     if effort not in SUPPORTED_REASONING_LEVELS:
         effort = "high"
@@ -1376,16 +1547,34 @@ def load_harness_config(
         if isinstance(raw_hpc, str) and str(raw_hpc).strip()
         else None
     )
+    raw_hpc_dict = payload.get("hpc_profile")
+    hpc_profile = dict(raw_hpc_dict) if isinstance(raw_hpc_dict, dict) else None
+    raw_mem = payload.get("memory_path")
+    memory_path = (
+        str(raw_mem).strip()
+        if isinstance(raw_mem, str) and str(raw_mem).strip()
+        else None
+    )
 
     return HarnessConfig(
         master=master,
         peers=peers,
+        worker=worker,
         reasoning_effort=effort,
         collab_mode=collab,
         pinned_packages=pinned_packages,
         hpc_profile_path=hpc_profile_path,
+        hpc_profile=hpc_profile,
+        memory_path=memory_path,
         show_thinking=bool(payload.get("show_thinking", True)),
         auto_compact=bool(payload.get("auto_compact", True)),
+        auto_compact_turn_threshold=max(
+            0, int(payload.get("auto_compact_turn_threshold", 6) or 0)
+        ),
+        auto_compact_cache_read_threshold=max(
+            0, int(payload.get("auto_compact_cache_read_threshold", 900_000) or 0)
+        ),
+        turn_budget_sec=max(0, int(payload.get("turn_budget_sec", 0) or 0)),
         animations=bool(payload.get("animations", True)),
     )
 

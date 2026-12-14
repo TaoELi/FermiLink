@@ -7877,6 +7877,7 @@ def cmd_research_workflow(args: argparse.Namespace) -> int:
     """Exploratory research orchestration: charter -> phase loop -> paper.
 
     Dependency note:
+
     - `research` delegates probe execution to `loop`, `drvloop`, or `exploop`
       depending on each task's executor.
     - This orchestrator is additive and never alters `reproduce` behavior.
@@ -8664,6 +8665,7 @@ def cmd_research(args: argparse.Namespace) -> int:
     """Run exploratory research orchestration (charter -> phase loop -> paper).
 
     Dependency note:
+
     - `research` delegates each probe to `loop`, `drvloop`, or `exploop`
       depending on the task's executor.
     - This path is additive and does not affect `reproduce`.

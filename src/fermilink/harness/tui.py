@@ -31,6 +31,7 @@ from fermilink.harness.types import (
     SUPPORTED_COLLAB_MODES,
     SUPPORTED_REASONING_LEVELS,
     ChatMessage,
+    ModelSpec,
     StreamEvent,
     ToolCallBlock,
 )
@@ -439,7 +440,7 @@ def _slash_command_uses_raw_tty_picker(stripped_cmd: str) -> bool:
             "harness::pi",
             "harness::opencode",
         }
-    if head in {"/peers", "/agents", "/collab", "/reasoning", "/thinking", "/pkg", "/login", "/local"}:
+    if head in {"/peers", "/agents", "/collab", "/reasoning", "/thinking", "/pkg", "/login", "/local", "/worker", "/hpc"}:
         return len(parts) == 1
     return False
 
@@ -932,12 +933,19 @@ async def _run_split_pane_scientific_tui(
     )
     app_ref[0] = app
 
-    async def _run_turn_into_transcript(prompt_text: str, *, show_user_bubble: bool = True) -> None:
+    async def _run_turn_into_transcript(
+        prompt_text: str,
+        *,
+        show_user_bubble: bool = True,
+        model_override: ModelSpec | None = None,
+        reasoning_effort_override: str | None = None,
+    ) -> None:
+        active_label = (model_override or runtime.config.master).display_label
         if show_user_bubble:
             blocks.append(_TranscriptBlock(kind="user", raw_text=prompt_text))
         scroll_state["auto_follow"] = True
         status_state["busy"] = True
-        status_state["label"] = f"Reasoning [{runtime.config.master.display_label}]..."
+        status_state["label"] = f"Reasoning [{active_label}]..."
 
         cur_proc: _TranscriptBlock | None = None
         cur_asst: _TranscriptBlock | None = None
@@ -956,7 +964,7 @@ async def _run_split_pane_scientific_tui(
             if ev.kind == "thinking_delta" and ev.text:
                 p = _ensure_proc()
                 p.thinking_text += ev.text
-                status_state["label"] = f"Reasoning [{runtime.config.master.display_label}]..."
+                status_state["label"] = f"Reasoning [{active_label}]..."
                 _invalidate()
             elif ev.kind == "tool_call" and ev.tool_call is not None:
                 p = _ensure_proc()
@@ -979,7 +987,7 @@ async def _run_split_pane_scientific_tui(
                     cur_proc = None
                 cur_asst.raw_text += ev.text
                 cur_asst.dirty = True
-                status_state["label"] = f"Responding [{runtime.config.master.display_label}]..."
+                status_state["label"] = f"Responding [{active_label}]..."
                 _invalidate()
             elif ev.kind == "status" and ev.text:
                 status_state["label"] = ev.text
@@ -994,7 +1002,12 @@ async def _run_split_pane_scientific_tui(
                 _invalidate()
 
         try:
-            await runtime.run_user_turn(prompt_text, on_event=_on_stream_event)
+            await runtime.run_user_turn(
+                prompt_text,
+                on_event=_on_stream_event,
+                model_override=model_override,
+                reasoning_effort_override=reasoning_effort_override,
+            )
         except BackendError as exc:
             blocks.append(
                 _TranscriptBlock(
@@ -1058,11 +1071,34 @@ async def _run_split_pane_scientific_tui(
                 if res.followup_master_prompt:
                     active_turn_task = asyncio.create_task(
                         _run_turn_into_transcript(
-                            res.followup_master_prompt, show_user_bubble=False
+                            res.followup_master_prompt,
+                            show_user_bubble=False,
+                            model_override=res.followup_model_override,
+                            reasoning_effort_override=res.followup_effort_override,
                         )
                     )
                     await active_turn_task
                     active_turn_task = None
+                    if res.post_turn_hook is not None:
+                        audit_emitted: list[str] = []
+                        remediation_prompt = await res.post_turn_hook(
+                            audit_emitted.append
+                        )
+                        if audit_emitted:
+                            blocks.append(
+                                _TranscriptBlock(
+                                    kind="system", raw_text="\n".join(audit_emitted)
+                                )
+                            )
+                            _invalidate()
+                        if remediation_prompt:
+                            active_turn_task = asyncio.create_task(
+                                _run_turn_into_transcript(
+                                    remediation_prompt, show_user_bubble=False
+                                )
+                            )
+                            await active_turn_task
+                            active_turn_task = None
                 continue
 
             active_turn_task = asyncio.create_task(
@@ -1090,7 +1126,10 @@ async def _execute_agent_turn_with_sigint(
     *,
     use_color: bool,
     ctrl_z_state: dict[str, bool] | None = None,
+    model_override: ModelSpec | None = None,
+    reasoning_effort_override: str | None = None,
 ) -> int:
+    active_label = (model_override or runtime.config.master).display_label
     animator = FermiCartoonAnimator(
         enabled=runtime.config.animations,
         use_color=use_color,
@@ -1099,7 +1138,7 @@ async def _execute_agent_turn_with_sigint(
         show_thinking=runtime.config.show_thinking,
         use_color=use_color,
         animator=animator,
-        master_label=runtime.config.master.display_label,
+        master_label=active_label,
     )
     loop = asyncio.get_running_loop()
     prev_handler = None
@@ -1125,11 +1164,13 @@ async def _execute_agent_turn_with_sigint(
         except ValueError:
             prev_handler = None
 
-    animator.start("thinking", f"Reasoning [{runtime.config.master.display_label}]")
+    animator.start("thinking", f"Reasoning [{active_label}]")
     try:
         await runtime.run_user_turn(
             prompt_text,
             on_event=renderer.handle_event,
+            model_override=model_override,
+            reasoning_effort_override=reasoning_effort_override,
         )
         await animator.stop()
         renderer.finish()
@@ -1188,7 +1229,17 @@ async def run_interactive_harness_async(
                 runtime,
                 res.followup_master_prompt,
                 use_color=use_color,
+                model_override=res.followup_model_override,
+                reasoning_effort_override=res.followup_effort_override,
             )
+            if rc == 0 and res.post_turn_hook is not None:
+                remediation_prompt = await res.post_turn_hook(lambda msg: print(msg))
+                if remediation_prompt:
+                    rc = await _execute_agent_turn_with_sigint(
+                        runtime,
+                        remediation_prompt,
+                        use_color=use_color,
+                    )
             _print_compact_turn_footer(runtime, use_color=use_color)
             return rc
         if stripped_once.startswith("!"):
@@ -1327,12 +1378,30 @@ async def run_interactive_harness_async(
                 if res.followup_master_prompt:
                     print()
                     try:
-                        await _execute_agent_turn_with_sigint(
+                        rc_follow = await _execute_agent_turn_with_sigint(
                             runtime,
                             res.followup_master_prompt,
                             use_color=use_color,
                             ctrl_z_state=ctrl_z_state,
+                            model_override=res.followup_model_override,
+                            reasoning_effort_override=res.followup_effort_override,
                         )
+                        if (
+                            rc_follow == 0
+                            and not ctrl_z_state["quit"]
+                            and res.post_turn_hook is not None
+                        ):
+                            remediation_prompt = await res.post_turn_hook(
+                                lambda msg: print(msg)
+                            )
+                            if remediation_prompt and not ctrl_z_state["quit"]:
+                                print()
+                                await _execute_agent_turn_with_sigint(
+                                    runtime,
+                                    remediation_prompt,
+                                    use_color=use_color,
+                                    ctrl_z_state=ctrl_z_state,
+                                )
                     except HarnessQuitRequested:
                         print()
                         return 0
@@ -1372,13 +1441,17 @@ HARNESS_ROOT_FLAGS = {
     "--continue",
     "-m",
     "--model",
+    "--worker",
     "-p",
     "--prompt",
     "--peers",
     "--pkg",
+    "--hpc",
+    "--memory",
     "--collab",
     "--reasoning",
     "--thinking",
+    "--turn-budget",
     "--tui-mode",
     "--no-anim",
     "--harness-help",
@@ -1404,7 +1477,7 @@ def build_harness_arg_parser() -> argparse.ArgumentParser:
         "--model",
         type=str,
         default=None,
-        help="Master model spec (e.g. `harness::agy`, `harness::pi`, `local/chemflow-qwen4`).",
+        help="Master model spec (e.g. `harness::codex`, `harness::claude`, `harness::agy`, `local/qwen2.5-coder:32b`).",
     )
     parser.add_argument(
         "--peers",
@@ -1413,17 +1486,42 @@ def build_harness_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated concurrent peer model specs for multi-provider collaboration.",
     )
     parser.add_argument(
+        "--worker",
+        type=str,
+        default=None,
+        help="Optional worker model spec for Stage-2 implementation in `sandwich` collaboration mode (`auto`, `<spec>`, or `off`).",
+    )
+    parser.add_argument(
         "--pkg",
         type=str,
         default=None,
         help="Comma-separated scientific packages to ground reasoning (e.g. `pyscf,maxwelllink`), or `off`.",
     )
     parser.add_argument(
+        "--hpc",
+        type=str,
+        default=None,
+        help="SLURM/HPC profile (`auto`, `<partition> [sbatch_flags...]`, saved profile name, file path, or `off`).",
+    )
+    parser.add_argument(
+        "--memory",
+        type=str,
+        default=None,
+        help="Job research memory in `~/.fermilink` (`init`, `session`, `workspace`, custom `.md` path, or `off`).",
+    )
+    parser.add_argument(
         "--collab",
         type=str,
         choices=list(SUPPORTED_COLLAB_MODES),
         default=None,
-        help="Multi-agent collaboration policy (`off`, `coexplore`, `consult`, `audit`, `compete`).",
+        help="Multi-agent collaboration policy (`off`, `coexplore`, `consult`, `audit`, `compete`, `sandwich`).",
+    )
+    parser.add_argument(
+        "--turn-budget",
+        dest="turn_budget",
+        type=int,
+        default=None,
+        help="Per-turn wall-clock budget in seconds (triggers 75%% wrap-up checkpoint before hard timeout; 0=off).",
     )
     parser.add_argument(
         "--reasoning",
@@ -1499,6 +1597,18 @@ def run_harness_cli(argv: list[str] | None = None) -> int:
     if args.peers is not None:
         raw_peers = [p.strip() for p in args.peers.split(",") if p.strip()]
         config.peers = [parse_model_spec(p) for p in raw_peers]
+    if args.worker is not None:
+        w_clean = args.worker.strip()
+        if w_clean.lower() in {"", "off", "none", "clear"}:
+            config.worker = None
+        elif w_clean.lower() != "auto":
+            config.worker = parse_model_spec(w_clean)
+            if not args.collab:
+                config.collab_mode = "sandwich"
+        elif not args.collab:
+            config.collab_mode = "sandwich"
+    if args.turn_budget is not None:
+        config.turn_budget_sec = max(0, int(args.turn_budget))
     if args.pkg is not None:
         pkg_clean = args.pkg.strip()
         if pkg_clean.lower() in {"", "off", "none", "clear"}:
@@ -1514,12 +1624,50 @@ def run_harness_cli(argv: list[str] | None = None) -> int:
     if args.no_anim:
         config.animations = False
 
+    init_memory_on_boot = False
+    if args.hpc is not None:
+        from fermilink.harness.prompt import parse_inline_hpc_spec
+
+        hpc_raw = args.hpc.strip()
+        if hpc_raw.lower() in {"", "off", "none", "clear"}:
+            config.hpc_profile = None
+            config.hpc_profile_path = "off"
+        else:
+            cand_hpc = Path(hpc_raw).expanduser()
+            res_hpc = cand_hpc if cand_hpc.is_absolute() else (cwd / cand_hpc).resolve()
+            if res_hpc.is_file():
+                config.hpc_profile = None
+                config.hpc_profile_path = str(res_hpc)
+            else:
+                inline_hpc = parse_inline_hpc_spec(hpc_raw)
+                config.hpc_profile = inline_hpc
+                config.hpc_profile_path = hpc_raw
+
+    if args.memory is not None:
+        mem_raw = args.memory.strip()
+        low_mem = mem_raw.lower()
+        if low_mem in {"off", "none", "disable"}:
+            config.memory_path = "off"
+        elif low_mem == "init":
+            config.memory_path = None
+            init_memory_on_boot = True
+        elif low_mem in {"session", "job"}:
+            config.memory_path = "session"
+            init_memory_on_boot = True
+        elif low_mem in {"", "auto", "workspace", "default"}:
+            config.memory_path = None
+        else:
+            config.memory_path = mem_raw
+            init_memory_on_boot = True
+
     session = (
         HarnessSession.load_latest_or_create(cwd)
         if args.continue_session
         else HarnessSession.create_new(cwd)
     )
     runtime = HarnessRuntime(cwd=cwd, config=config, session=session)
+    if init_memory_on_boot:
+        runtime.initialize_memory_file()
 
     return asyncio.run(
         run_interactive_harness_async(

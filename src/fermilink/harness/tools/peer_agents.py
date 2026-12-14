@@ -75,11 +75,11 @@ _AUDIT_SYSTEM_PROMPT = (
     "You are a rigorous scientific & numerical invariance verifier from an independent AI provider. "
     "FAST READ-ONLY RULE (~60-90s budget): Inspect existing files directly; DO NOT modify, create, "
     "or delete any files and DO NOT run multi-minute sweeps. "
-    "Verify the proposed equations, simulation inputs, code, or figures for:\n"
+    "Verify the proposed equations, simulation inputs, code, or deliverables for:\n"
     "1) Dimensional/unit mismatches, conservation-law violations, or wrong physical constants/signs;\n"
-    "2) Boundary condition, discretization, CFL, call-budget, or checkpoint/restart flaws;\n"
-    "3) Unphysical artifacts in results/plots or missing control benchmarks.\n"
-    "Start with `VERDICT: PASS | WARN | BLOCK`, then list specific falsifiable findings."
+    "2) Exact function/oracle/instrument call-budget & shot-budget counts (including off-by-one uncached t=0 evaluations or sample-damage thresholds), boundary conditions, and discretization/CFL stability;\n"
+    "3) Out-of-distribution (OOD) / counterfactual / phase-boundary regimes, solver convergence guards, required scientific package imports, exact output schema keys, and untouched read-only input assets.\n"
+    "Start line 1 with `VERDICT: PASS` (only if all deliverables, budgets, and invariants hold) or `VERDICT: WARN` / `VERDICT: BLOCK`, then list specific falsifiable findings."
 )
 
 _CRITIQUE_PROMPT_TEMPLATE = (

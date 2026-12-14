@@ -13,11 +13,15 @@ _HARNESS_HELP_EPILOG = """\
 Interactive Scientific Agent Harness (default bare `fermilink`):
   fermilink                        Launch interactive scientific TUI agent loop
   -c, --continue                   Resume most recent session in current folder
-  -m, --model <spec>               Master model/harness (e.g. harness::agy, harness::pi, local/chemflow-qwen4)
+  -m, --model <spec>               Master model/harness (e.g. harness::codex, harness::claude, harness::agy, local/qwen2.5-coder:32b)
   --peers <spec1,spec2>            Concurrent peer models for /coexplore, /council, and peer_agents
+  --worker <spec|auto|off>         Optional Stage-2 implementation worker model for sandwich routing
   --pkg <pkg1,pkg2|off>            Ground reasoning in scientific packages (e.g. pyscf,maxwelllink) or off
-  --collab <mode>                  Collaboration policy (off, coexplore, consult, audit, compete)
+  --hpc <auto|part [flags]|off>    Bind SLURM profile without JSON (e.g. auto, "regular --cpus-per-task=4")
+  --memory <init|session|path|off> Job research memory hosted in ~/.fermilink disk map (keeps workdir clean)
+  --collab <mode>                  Collaboration policy (off, coexplore, consult, audit, compete, sandwich)
   --reasoning <level>              Reasoning effort (off, low, medium, high, xhigh)
+  --turn-budget <seconds>          Per-turn wall-clock budget with 75% deliverable wrap-up checkpoint
   -p, --prompt <text|/cmd>         Run a single prompt or /slash command and exit
   --no-anim                        Disable terminal cartoon & spinner animations
   --harness-help                   Print standalone harness option reference

@@ -23,11 +23,66 @@ def _new_entry_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
-def _encode_cwd_slug(cwd: Path) -> str:
+def encode_cwd_slug(cwd: Path) -> str:
     resolved = str(cwd.resolve())
     tail = re.sub(r"[^A-Za-z0-9._-]+", "-", cwd.resolve().name).strip("-") or "root"
     digest = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:10]
     return f"{tail}-{digest}"
+
+
+_encode_cwd_slug = encode_cwd_slug
+
+
+def resolve_job_disk_map_dir(
+    cwd: Path,
+    *,
+    sessions_root: Path | None = None,
+) -> Path:
+    """Return `~/.fermilink/sessions/<cwd-slug>` disk-mapped directory for `cwd`."""
+    root = sessions_root or resolve_sessions_root()
+    folder = root / encode_cwd_slug(cwd)
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def resolve_harness_memory_path(
+    cwd: Path,
+    *,
+    sessions_root: Path | None = None,
+    session_id: str | None = None,
+    configured_memory: str | None = None,
+) -> Path | None:
+    """Resolve persistent research memory path inside `~/.fermilink`'s disk map for this job/workspace.
+
+    Modes for `configured_memory` (or `FERMILINK_HARNESS_MEMORY_PATH`):
+    - `None` / `""` / `"auto"` / `"workspace"` / `"default"` / `"init"`:
+      `<sessions_root>/<cwd_slug>/memory.md`
+    - `"session"` / `"job"`:
+      `<sessions_root>/<cwd_slug>/memory-<session_id>.md`
+    - `"off"` / `"none"` / `"false"`:
+      disabled (`None`)
+    - Any other file path string:
+      custom path (expanded and resolved relative to `cwd` if relative).
+    """
+    import os
+
+    raw = (
+        configured_memory
+        if configured_memory is not None and str(configured_memory).strip()
+        else os.getenv("FERMILINK_HARNESS_MEMORY_PATH", "").strip()
+    )
+    mode = raw.strip().lower() if raw else "auto"
+    if mode in {"off", "none", "false", "disable", "disabled"}:
+        return None
+    if mode in {"", "auto", "workspace", "default", "init"}:
+        return resolve_job_disk_map_dir(cwd, sessions_root=sessions_root) / "memory.md"
+    if mode in {"session", "job"}:
+        folder = resolve_job_disk_map_dir(cwd, sessions_root=sessions_root)
+        sid = (session_id or "active").strip() or "active"
+        return folder / f"memory-{sid}.md"
+
+    custom = Path(raw).expanduser()
+    return custom.resolve() if custom.is_absolute() else (cwd / custom).resolve()
 
 
 @dataclass
@@ -386,13 +441,30 @@ class HarnessSession:
         native_id: str,
         synced_msg_count: int,
         anchor_leaf_id: str | None = None,
+        raw_cumulative_usage: dict[str, Any] | None = None,
     ) -> None:
-        payload = {
+        prev = self.cli_sessions.get(spec_id)
+        preserved_raw = (
+            dict(raw_cumulative_usage)
+            if isinstance(raw_cumulative_usage, dict)
+            else (
+                dict(prev["raw_cumulative_usage"])
+                if (
+                    isinstance(prev, dict)
+                    and prev.get("native_id") == native_id
+                    and isinstance(prev.get("raw_cumulative_usage"), dict)
+                )
+                else None
+            )
+        )
+        payload: dict[str, Any] = {
             "spec_id": spec_id,
             "native_id": native_id,
             "synced_msg_count": int(synced_msg_count),
             "anchor_leaf_id": anchor_leaf_id or self.leaf_id,
         }
+        if preserved_raw is not None:
+            payload["raw_cumulative_usage"] = preserved_raw
         self.cli_sessions[spec_id] = payload
         self._append_entry("cli_session", payload, advance_leaf=False)
 
@@ -512,6 +584,31 @@ class HarnessSession:
             advance_leaf=False,
         )
         return True
+
+    def active_branch_compaction_metrics(self) -> tuple[int, int, int]:
+        """Return `(assistant_turns_since_compact, cumulative_cache_read_since_compact, latest_uncached_input)`."""
+        branch = self.get_active_branch_entries()
+        last_compaction_idx = -1
+        for idx, entry in enumerate(branch):
+            if entry.entry_type == "compaction":
+                last_compaction_idx = idx
+        slice_entries = (
+            branch[last_compaction_idx + 1 :] if last_compaction_idx >= 0 else branch
+        )
+        asst_turns = 0
+        cum_cache_read = 0
+        latest_uncached_in = 0
+        for entry in slice_entries:
+            if entry.entry_type != "message":
+                continue
+            msg = ChatMessage.from_dict(entry.payload)
+            if msg.role == "assistant" and msg.usage is not None:
+                asst_turns += 1
+                cum_cache_read += msg.usage.cache_read_tokens
+                latest_uncached_in = (
+                    msg.usage.input_tokens + msg.usage.cache_write_tokens
+                )
+        return asst_turns, cum_cache_read, latest_uncached_in
 
     def compute_usage_totals(
         self,

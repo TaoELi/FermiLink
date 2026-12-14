@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 BackendKind = Literal["api", "harness"]
 ReasoningLevel = Literal["off", "low", "medium", "high", "xhigh", "max"]
-CollabMode = Literal["off", "coexplore", "consult", "audit", "compete"]
+CollabMode = Literal["off", "coexplore", "consult", "audit", "compete", "sandwich"]
 
 SUPPORTED_REASONING_LEVELS: tuple[str, ...] = (
     "off",
@@ -23,6 +23,7 @@ SUPPORTED_COLLAB_MODES: tuple[str, ...] = (
     "consult",
     "audit",
     "compete",
+    "sandwich",
 )
 
 

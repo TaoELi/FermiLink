@@ -29,7 +29,7 @@ from fermilink.harness.prompt import (
     discover_scientific_skills,
     resolve_active_hpc_profile,
 )
-from fermilink.harness.session import HarnessSession
+from fermilink.harness.session import HarnessSession, resolve_harness_memory_path
 from fermilink.harness.tools import (
     ToolContext,
     ToolRegistry,
@@ -38,6 +38,7 @@ from fermilink.harness.tools import (
 from fermilink.harness.types import (
     ChatMessage,
     ImageAttachment,
+    ModelSpec,
     StreamEvent,
     format_compact_tokens,
 )
@@ -192,10 +193,45 @@ class HarnessRuntime:
         self.extra_package_ids: list[str] = []
         self.hpc_profile_path: Path | None = None
         self.hpc_profile_data: dict | None = None
+        self.hpc_profiles_store_path: Path | None = (
+            (config_path.parent / "hpc_profiles.json") if config_path is not None else None
+        )
         self.refresh_resources()
 
+    @property
+    def memory_path(self) -> Path | None:
+        """Return active disk-mapped research memory path in `~/.fermilink` (or custom/off)."""
+        return resolve_harness_memory_path(
+            self.cwd,
+            sessions_root=self.sessions_root,
+            session_id=self.session.session_id,
+            configured_memory=self.config.memory_path,
+        )
+
+    def initialize_memory_file(self, *, overwrite: bool = False) -> Path | None:
+        """Ensure the disk-mapped scientific memory file exists for this job."""
+        mem_path = self.memory_path
+        if mem_path is None:
+            return None
+        if mem_path.is_file() and not overwrite:
+            return mem_path
+        mem_path.parent.mkdir(parents=True, exist_ok=True)
+        mem_path.write_text(
+            "# FermiLink Job Scientific Memory\n\n"
+            f"- Workspace: `{self.cwd}`\n"
+            f"- Session: `{self.session.session_id}`\n\n"
+            "## Short-Term Memory (Operational)\n"
+            "### Plan\n- [ ] Define baseline hypothesis, governing equations, and simulation parameters\n\n"
+            "### Progress log\n\n"
+            "## Long-Term Memory (Persistent)\n"
+            "### File map\n\n### Simulation history\n\n### Key results\n\n"
+            "### Parameter source mapping\n\n### Simulation uncertainty\n",
+            encoding="utf-8",
+        )
+        return mem_path
+
     def refresh_resources(self) -> None:
-        """Reload scientific package catalog, `<available_skills>`, and `HPC_PROFILE.json`."""
+        """Reload scientific package catalog, `<available_skills>`, and active SLURM/HPC profile."""
         self.package_catalog = load_unified_package_catalog(
             scipkg_root=self.scipkg_root,
             custom_path=self.custom_packages_path,
@@ -213,6 +249,8 @@ class HarnessRuntime:
         self.hpc_profile_path, self.hpc_profile_data = resolve_active_hpc_profile(
             cwd=self.cwd,
             configured_path=self.config.hpc_profile_path,
+            configured_profile=self.config.hpc_profile,
+            profiles_path=self.hpc_profiles_store_path,
         )
         self.git_branch = _detect_git_branch(self.cwd)
 
@@ -247,6 +285,7 @@ class HarnessRuntime:
         return build_default_tool_registry(include_peers=True if has_peers else True)
 
     def build_system_prompt(self, registry: ToolRegistry) -> str:
+        mem = self.memory_path
         return build_minimal_system_prompt(
             cwd=self.cwd,
             tool_summaries=registry.summaries(),
@@ -258,6 +297,8 @@ class HarnessRuntime:
             peers=self.config.peers,
             collab_mode=self.config.collab_mode,
             is_cli_harness=(self.config.master.backend == "harness"),
+            memory_path=mem,
+            memory_disabled=(mem is None),
         )
 
     def make_tool_context(
@@ -336,22 +377,81 @@ class HarnessRuntime:
         summary = res.message.text.strip()
         if summary:
             self.session.append_compaction(summary, usage=res.usage)
+            self._sync_compaction_to_memory(summary)
         return summary or "Compaction produced empty summary."
+
+    def _sync_compaction_to_memory(self, summary: str) -> None:
+        """Persist compacted scientific ledger into `~/.fermilink` disk-mapped job memory when active."""
+        mem_path = self.memory_path
+        if mem_path is None:
+            return
+        mem_cfg = (self.config.memory_path or "").strip().lower()
+        if not mem_path.is_file() and mem_cfg not in {"session", "job", "init"}:
+            return
+        if not mem_path.is_file():
+            self.initialize_memory_file()
+        if not mem_path.is_file():
+            return
+        try:
+            raw = mem_path.read_text(encoding="utf-8", errors="replace")
+            header = "## Latest Compacted State Ledger\n"
+            block = f"{header}\n{summary.strip()}\n"
+            if header in raw:
+                prefix = raw.split(header, 1)[0].rstrip()
+                updated = f"{prefix}\n\n{block}"
+            else:
+                updated = f"{raw.rstrip()}\n\n{block}"
+            mem_path.write_text(updated, encoding="utf-8")
+        except OSError:
+            pass
+
+    def should_auto_compact_pre_turn(self) -> bool:
+        """Check both the 85% context-window limit AND the multi-turn / cache-read economy triggers."""
+        if not self.config.auto_compact:
+            return False
+        ctx_limit = max(16_000, self.config.master.context_window)
+        if self.session.latest_prompt_tokens > int(
+            ctx_limit * AUTO_COMPACT_THRESHOLD_RATIO
+        ):
+            return True
+
+        asst_turns, cum_cache_read, latest_uncached_in = (
+            self.session.active_branch_compaction_metrics()
+        )
+        cache_thresh = self.config.auto_compact_cache_read_threshold
+        if (
+            cache_thresh > 0
+            and asst_turns >= 2
+            and cum_cache_read >= cache_thresh
+        ):
+            return True
+
+        turn_thresh = self.config.auto_compact_turn_threshold
+        if (
+            turn_thresh > 0
+            and asst_turns >= turn_thresh
+            and (
+                cum_cache_read >= max(100_000, cache_thresh // 4)
+                or latest_uncached_in >= 24_000
+                or self.session.latest_prompt_tokens >= 24_000
+            )
+        ):
+            return True
+        return False
 
     async def run_user_turn(
         self,
         user_input: str,
         *,
         on_event: EventCallback | None = None,
+        model_override: ModelSpec | None = None,
+        reasoning_effort_override: str | None = None,
     ) -> ChatMessage | None:
         """Execute a complete multi-step agent turn (LLM <-> scientific tools) until settled."""
-        # Auto-compact prior history BEFORE appending `user_msg` so the new prompt & images are never swallowed
-        ctx_limit = max(16_000, self.config.master.context_window)
-        if (
-            self.config.auto_compact
-            and self.session.latest_prompt_tokens
-            > int(ctx_limit * AUTO_COMPACT_THRESHOLD_RATIO)
-        ):
+        active_master = model_override or self.config.master
+        active_effort = reasoning_effort_override or self.config.reasoning_effort
+        # Auto-compact prior history BEFORE appending `user_msg` (via 85% window limit OR turn/cache-read economy trigger)
+        if self.should_auto_compact_pre_turn():
             try:
                 await self.compact_session(on_event=on_event)
             except BackendError:
@@ -379,7 +479,7 @@ class HarnessRuntime:
                     break
 
                 # Mid-loop auto-compact only after tool iterations (`_step > 0`)
-                ctx_limit = max(16_000, self.config.master.context_window)
+                ctx_limit = max(16_000, active_master.context_window)
                 if (
                     _step > 0
                     and self.config.auto_compact
@@ -397,10 +497,23 @@ class HarnessRuntime:
                     except BackendError:
                         pass
 
-                system_prompt = self.build_system_prompt(registry)
+                system_prompt = build_minimal_system_prompt(
+                    cwd=self.cwd,
+                    tool_summaries=registry.summaries(),
+                    skills=self.skills,
+                    active_package_ids=self.active_package_ids,
+                    package_catalog=self.package_catalog,
+                    extra_packages=self.extra_package_ids,
+                    hpc_profile=(self.hpc_profile_path, self.hpc_profile_data),
+                    peers=self.config.peers,
+                    collab_mode=self.config.collab_mode,
+                    is_cli_harness=(active_master.backend == "harness"),
+                    memory_path=self.memory_path,
+                    memory_disabled=(self.memory_path is None),
+                )
                 history = self.session.build_active_messages()
                 backend = create_backend(
-                    self.config.master,
+                    active_master,
                     cwd=self.cwd,
                     auth_path=self.auth_path,
                     http_client=self.http_client,
@@ -409,21 +522,21 @@ class HarnessRuntime:
                     runtime_config=self.config,
                 )
 
-                self.live_status = f"reasoning ({self.config.master.display_label})..."
+                self.live_status = f"reasoning ({active_master.display_label})..."
                 self._in_stream_turn = True
                 try:
                     turn_res = await backend.stream_turn(
                         system_prompt=system_prompt,
                         messages=history,
                         tools=registry.schemas(),
-                        reasoning_effort=self.config.reasoning_effort,
+                        reasoning_effort=active_effort,
                         on_event=on_event,
                         abort_event=abort_ev,
                     )
                 finally:
                     self._in_stream_turn = False
                 self.live_status = ""
-                if self.config.master.backend == "harness":
+                if active_master.backend == "harness":
                     self.session.reload_external_updates()
                 last_assistant = turn_res.message
 
@@ -437,7 +550,7 @@ class HarnessRuntime:
                     ) and not last_assistant.tool_calls:
                         self.session.append_message(last_assistant)
                     prev_cli_state = self.session.cli_sessions.get(
-                        self.config.master.spec_id
+                        active_master.spec_id
                     )
                     synced_before_steer = len(self.session.build_active_messages())
                     while self.steering_queue:
@@ -457,7 +570,7 @@ class HarnessRuntime:
                         )
                     if prev_cli_state and prev_cli_state.get("native_id"):
                         self.session.set_cli_session_state(
-                            spec_id=self.config.master.spec_id,
+                            spec_id=active_master.spec_id,
                             native_id=str(prev_cli_state["native_id"]),
                             synced_msg_count=synced_before_steer,
                         )
